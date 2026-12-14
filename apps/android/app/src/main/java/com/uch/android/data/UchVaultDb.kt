@@ -56,11 +56,22 @@ data class LocalSnippet(
     val updatedAt: String,
 )
 
+data class IngestResult(
+    val item: LocalItem,
+    val deduplicated: Boolean,
+)
+
 class UchVaultDb(private val context: Context) :
     SQLiteOpenHelper(context, "uch_vault.db", null, 2) {
 
     private val vaultDir: File = File(context.filesDir, "vault").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("uch_prefs", Context.MODE_PRIVATE)
+    private val ingestLock = Any()
+
+    init {
+        // Clean up any historical duplicates created before v0.3.2
+        runCatching { deduplicateExistingItems() }
+    }
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -163,17 +174,33 @@ class UchVaultDb(private val context: Context) :
     fun getFormattedRecoveryKey(): String = E2eeCrypto.formatRecoveryKey(getOrCreateE2eeMasterKey())
 
     // Loop & unchanged-clipboard deduplication across focus/listener callbacks (IN-12, IN-19)
+    @Volatile
+    private var lastWrittenHashCache: String? = null
+    @Volatile
+    private var lastWrittenAtMsCache: Long = 0L
+    @Volatile
+    private var lastObservedSigCache: String? = null
+
     private var lastWrittenHash: String?
-        get() = prefs.getString("last_written_hash", null)
-        set(v) = prefs.edit().putString("last_written_hash", v).apply()
+        get() = lastWrittenHashCache ?: prefs.getString("last_written_hash", null)
+        set(v) {
+            lastWrittenHashCache = v
+            prefs.edit().putString("last_written_hash", v).apply()
+        }
 
     private var lastWrittenAtMs: Long
-        get() = prefs.getLong("last_written_ms", 0L)
-        set(v) = prefs.edit().putLong("last_written_ms", v).apply()
+        get() = if (lastWrittenAtMsCache > 0L) lastWrittenAtMsCache else prefs.getLong("last_written_ms", 0L)
+        set(v) {
+            lastWrittenAtMsCache = v
+            prefs.edit().putLong("last_written_ms", v).apply()
+        }
 
     var lastObservedClipSignature: String?
-        get() = prefs.getString("last_obs_clip_sig", null)
-        set(v) = prefs.edit().putString("last_obs_clip_sig", v).apply()
+        get() = lastObservedSigCache ?: prefs.getString("last_obs_clip_sig", null)
+        set(v) {
+            lastObservedSigCache = v
+            prefs.edit().putString("last_obs_clip_sig", v).apply()
+        }
 
     fun markInternalClipboardWrite(bytes: ByteArray) {
         lastWrittenHash = UchCoreUtils.sha256Hex(bytes)
@@ -277,13 +304,100 @@ class UchVaultDb(private val context: Context) :
         }
     }
 
-    fun ingestBytes(
+    private fun findReadyObjectIdByHashes(hashes: List<String>): String? {
+        if (hashes.isEmpty()) return null
+        val placeholders = hashes.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            """
+            SELECT o.id FROM local_objects o
+            JOIN local_versions v ON v.id = o.current_version_id OR v.id = o.original_version_id
+            WHERE o.state NOT IN ('deleted', 'trashed') AND v.hash_sha256 IN ($placeholders)
+            ORDER BY o.updated_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            hashes.toTypedArray(),
+        ).use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return null
+    }
+
+    /**
+     * Merges any existing non-trashed duplicate items sharing the same active content SHA-256
+     * (keeping the pinned / synced / preview-enriched / most-recent item) and removes orphaned blobs.
+     */
+    fun deduplicateExistingItems(): Int = synchronized(ingestLock) {
+        val ready = listItems(includeTrashed = false)
+        val byHash = ready.mapNotNull { item ->
+            val h = item.activeVersion?.hashSha256 ?: return@mapNotNull null
+            h to item
+        }.groupBy({ it.first }, { it.second })
+
+        var removed = 0
+        writableDatabase.beginTransaction()
+        try {
+            for ((_, group) in byHash) {
+                if (group.size <= 1) continue
+                val sorted = group.sortedWith(
+                    compareByDescending<LocalItem> { it.isPinned }
+                        .thenByDescending { it.cloudObjectId != null }
+                        .thenByDescending { it.linkPreview?.title != null }
+                        .thenByDescending { !it.htmlText.isNullOrBlank() }
+                        .thenByDescending { it.versions.size }
+                        .thenByDescending { it.updatedAt }
+                )
+                val survivor = sorted.first()
+                val bestHtml = survivor.htmlText ?: sorted.firstNotNullOfOrNull { it.htmlText }
+                val bestPreview = survivor.linkPreview?.takeIf { !it.title.isNullOrBlank() }
+                    ?: sorted.firstNotNullOfOrNull { it.linkPreview?.takeIf { lp -> !lp.title.isNullOrBlank() } }
+                    ?: survivor.linkPreview
+
+                val survivorValues = ContentValues().apply {
+                    if (bestHtml != null && survivor.htmlText == null) put("html_text", bestHtml)
+                    if (bestPreview != null && survivor.linkPreview?.title == null && bestPreview.title != null) {
+                        put("link_preview_json", bestPreview.toJsonString())
+                        put("title", bestPreview.title.take(120))
+                    }
+                }
+                if (survivorValues.size() > 0) {
+                    writableDatabase.update("local_objects", survivorValues, "id = ?", arrayOf(survivor.id))
+                }
+
+                for (dup in sorted.drop(1)) {
+                    writableDatabase.delete("local_objects", "id = ?", arrayOf(dup.id))
+                    removed++
+                }
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+
+        if (removed > 0) {
+            pruneUnreferencedBlobs()
+        }
+        removed
+    }
+
+    private fun pruneUnreferencedBlobs() {
+        val referenced = mutableSetOf<String>()
+        readableDatabase.rawQuery("SELECT blob_path FROM local_versions", null).use { c ->
+            while (c.moveToNext()) referenced.add(c.getString(0))
+        }
+        vaultDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name !in referenced) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    fun ingestBytesWithStatus(
         title: String,
         bytes: ByteArray,
         filenameHint: String,
         sourceType: String,
         declaredMimeHint: String? = null,
-    ): LocalItem {
+    ): IngestResult = synchronized(ingestLock) {
         val mimeInfo = UchCoreUtils.detectMimeFromBytes(bytes, filenameHint)
         val effectiveMime = if (mimeInfo.detectedMime == "application/octet-stream" && !declaredMimeHint.isNullOrBlank()) {
             declaredMimeHint
@@ -298,9 +412,24 @@ class UchVaultDb(private val context: Context) :
             else -> mimeInfo.logicalType
         }
 
+        val hash = UchCoreUtils.sha256Hex(bytes)
+        val existingId = findReadyObjectIdByHashes(listOf(hash))
+        if (existingId != null) {
+            val now = Instant.now().toString()
+            writableDatabase.update(
+                "local_objects",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(existingId),
+            )
+            return@synchronized IngestResult(
+                item = listItems(includeTrashed = true).first { it.id == existingId },
+                deduplicated = true,
+            )
+        }
+
         val objId = UchCoreUtils.opaqueId("acnt")
         val verId = UchCoreUtils.opaqueId("aver")
-        val hash = UchCoreUtils.sha256Hex(bytes)
         val blobName = "${verId}_${UchCoreUtils.sanitizeFilename(filenameHint)}"
         val blobFile = File(vaultDir, blobName).apply { writeBytes(bytes) }
         val durationMs = probeMediaDurationMs(blobFile, effectiveMime)
@@ -347,17 +476,27 @@ class UchVaultDb(private val context: Context) :
         } finally {
             writableDatabase.endTransaction()
         }
-
-        return listItems(includeTrashed = true).first { it.id == objId }
+        return@synchronized IngestResult(
+            item = listItems(includeTrashed = true).first { it.id == objId },
+            deduplicated = false,
+        )
     }
 
-    fun ingestText(
+    fun ingestBytes(
+        title: String,
+        bytes: ByteArray,
+        filenameHint: String,
+        sourceType: String,
+        declaredMimeHint: String? = null,
+    ): LocalItem = ingestBytesWithStatus(title, bytes, filenameHint, sourceType, declaredMimeHint).item
+
+    fun ingestTextWithStatus(
         title: String?,
         text: String,
         sourceType: String,
         forceSensitive: Boolean = false,
         htmlText: String? = null,
-    ): LocalItem {
+    ): IngestResult = synchronized(ingestLock) {
         if (!forceSensitive) {
             val scan = UchCoreUtils.detectSensitiveContent(text)
             if (scan.hasSensitiveContent) {
@@ -367,7 +506,30 @@ class UchVaultDb(private val context: Context) :
             }
         }
         val trimmed = text.trim()
+        val canonicalText = trimmed.replace("\r\n", "\n")
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(trimmed)
+        val rawBytes = text.toByteArray(Charsets.UTF_8)
+        val rawHash = UchCoreUtils.sha256Hex(rawBytes)
+        val canonicalHash = UchCoreUtils.sha256Hex(canonicalText.toByteArray(Charsets.UTF_8))
+
+        val existingId = findReadyObjectIdByHashes(listOf(rawHash, canonicalHash).distinct())
+        if (existingId != null) {
+            val now = Instant.now().toString()
+            val existing = listItems(includeTrashed = true).first { it.id == existingId }
+            val cv = ContentValues().apply {
+                put("updated_at", now)
+                if (!htmlText.isNullOrBlank() && existing.htmlText.isNullOrBlank()) {
+                    put("html_text", htmlText)
+                    if (existing.logicalType == "text") put("logical_type", "rich_text")
+                }
+            }
+            writableDatabase.update("local_objects", cv, "id = ?", arrayOf(existingId))
+            return@synchronized IngestResult(
+                item = listItems(includeTrashed = true).first { it.id == existingId },
+                deduplicated = true,
+            )
+        }
+
         val defaultPreview = if (isUrl) {
             val host = runCatching { java.net.URL(trimmed).host.removePrefix("www.") }.getOrDefault(trimmed)
             LinkPreview(url = trimmed, domain = host, title = null, description = null, imageUrl = null)
@@ -376,12 +538,12 @@ class UchVaultDb(private val context: Context) :
         val resolvedTitle = title?.takeIf { it.isNotBlank() }
             ?: defaultPreview?.domain
             ?: trimmed.replace('\n', ' ').take(48)
-        val bytes = text.toByteArray(Charsets.UTF_8)
+        val storedBytes = if (isUrl) trimmed.toByteArray(Charsets.UTF_8) else rawBytes
+        val storedHash = UchCoreUtils.sha256Hex(storedBytes)
         val objId = UchCoreUtils.opaqueId("acnt")
         val verId = UchCoreUtils.opaqueId("aver")
-        val hash = UchCoreUtils.sha256Hex(bytes)
         val blobName = "${verId}_clip.txt"
-        File(vaultDir, blobName).writeBytes(bytes)
+        File(vaultDir, blobName).writeBytes(storedBytes)
         val now = Instant.now().toString()
 
         writableDatabase.beginTransaction()
@@ -413,8 +575,8 @@ class UchVaultDb(private val context: Context) :
                     put("object_id", objId)
                     put("parent_version_ids", "[]")
                     put("mime", if (isUrl) "text/uri-list" else "text/plain")
-                    put("bytes", bytes.size.toLong())
-                    put("hash_sha256", hash)
+                    put("bytes", storedBytes.size.toLong())
+                    put("hash_sha256", storedHash)
                     put("kind", "original")
                     put("blob_path", blobName)
                     put("created_at", now)
@@ -424,8 +586,19 @@ class UchVaultDb(private val context: Context) :
         } finally {
             writableDatabase.endTransaction()
         }
-        return listItems(includeTrashed = true).first { it.id == objId }
+        return@synchronized IngestResult(
+            item = listItems(includeTrashed = true).first { it.id == objId },
+            deduplicated = false,
+        )
     }
+
+    fun ingestText(
+        title: String?,
+        text: String,
+        sourceType: String,
+        forceSensitive: Boolean = false,
+        htmlText: String? = null,
+    ): LocalItem = ingestTextWithStatus(title, text, sourceType, forceSensitive, htmlText).item
 
     fun updateLinkPreview(objectId: String, preview: LinkPreview) {
         writableDatabase.update(

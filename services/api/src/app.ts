@@ -85,9 +85,9 @@ export async function buildApp(options: BuildAppOptions): Promise<{ app: Fastify
     const bytes = fs.readFileSync(apkCandidatePath);
     const host = req.headers.host ?? 'localhost:4000';
     return {
-      version_name: '0.3.1',
-      version_code: 5,
-      release_notes: 'Hardened in-app APK updater (follows GitHub CDN redirects, download progress, permission resume, error reporting) + onResume clipboard reload.',
+      version_name: '0.3.2',
+      version_code: 6,
+      release_notes: 'Progressive disclosure UI/UX, Auto-Save On/Off clarity & help guide, automatic clipboard & library deduplication.',
       sha256: sha256Hex(bytes),
       apk_url: `http://${host}/v1/app/android/apk`,
     };

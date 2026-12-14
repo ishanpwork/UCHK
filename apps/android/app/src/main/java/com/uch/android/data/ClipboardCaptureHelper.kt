@@ -15,8 +15,11 @@ import kotlinx.coroutines.launch
 
 data class ClipboardCaptureOutcome(
     val capturedItems: List<LocalItem>,
+    val deduplicatedCount: Int = 0,
     val skippedReason: String? = null,
-)
+) {
+    val anyChanged: Boolean get() = capturedItems.isNotEmpty() || deduplicatedCount > 0
+}
 
 /**
  * Raycast / Maccy-grade multi-type clipboard ingestion for MainActivity & IME Service.
@@ -32,17 +35,19 @@ object ClipboardCaptureHelper {
         onItemsEnriched: (() -> Unit)? = null,
     ): ClipboardCaptureOutcome {
         if (vault.isCapturePaused) {
-            return ClipboardCaptureOutcome(emptyList(), "Capture is paused.")
+            return ClipboardCaptureOutcome(emptyList(), 0, "Auto-save is off.")
         }
 
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = cm.primaryClip ?: return ClipboardCaptureOutcome(
             emptyList(),
+            0,
             if (manualTrigger) "Clipboard is empty." else null,
         )
         if (clip.itemCount == 0) {
             return ClipboardCaptureOutcome(
                 emptyList(),
+                0,
                 if (manualTrigger) "Clipboard is empty." else null,
             )
         }
@@ -52,25 +57,29 @@ object ClipboardCaptureHelper {
             if (sensitive) {
                 return ClipboardCaptureOutcome(
                     emptyList(),
-                    "OS marked clipboard content as sensitive; skipped capture (IN-03).",
+                    0,
+                    "Skipped sensitive clipboard content (marked private by OS).",
                 )
             }
         }
 
         val sig = buildClipSignature(clip)
         if (!manualTrigger && sig == vault.lastObservedClipSignature) {
-            return ClipboardCaptureOutcome(emptyList(), null)
+            return ClipboardCaptureOutcome(emptyList(), 0, null)
         }
 
-        val captured = mutableListOf<LocalItem>()
+        val capturedNew = mutableListOf<LocalItem>()
+        val dedupedItems = mutableListOf<LocalItem>()
         var lastError: String? = null
 
         for (i in 0 until clip.itemCount) {
             val entry = clip.getItemAt(i)
             val uri = entry.uri
             if (uri != null) {
-                val item = ingestClipUri(context, vault, uri, clip.description, sourceTag)
-                if (item != null) captured.add(item)
+                val res = ingestClipUri(context, vault, uri, clip.description, sourceTag)
+                if (res != null) {
+                    if (res.deduplicated) dedupedItems.add(res.item) else capturedNew.add(res.item)
+                }
                 continue
             }
 
@@ -80,26 +89,28 @@ object ClipboardCaptureHelper {
             if (vault.isSelfGeneratedClipboardWrite(text)) continue
 
             try {
-                val saved = vault.ingestText(
+                val res = vault.ingestTextWithStatus(
                     title = null,
                     text = text,
                     sourceType = sourceTag,
                     forceSensitive = false,
                     htmlText = rawHtml,
                 )
-                captured.add(saved)
+                if (res.deduplicated) dedupedItems.add(res.item) else capturedNew.add(res.item)
             } catch (sec: SecurityException) {
                 lastError = "Sensitive clip suppressed: ${sec.message}"
             }
         }
 
-        if (captured.isNotEmpty() || lastError != null) {
+        if (capturedNew.isNotEmpty() || dedupedItems.isNotEmpty() || lastError != null) {
             vault.lastObservedClipSignature = sig
         }
 
-        // Enrich copied public URLs asynchronously with SSRF-safe Link Preview metadata (IN-09)
+        // Enrich copied public URLs lacking fetched titles asynchronously
         if (vault.autoFetchLinkPreviews) {
-            val urlItems = captured.filter { it.logicalType == "url" }
+            val urlItems = (capturedNew + dedupedItems).filter {
+                it.logicalType == "url" && it.linkPreview?.title.isNullOrBlank()
+            }
             if (urlItems.isNotEmpty()) {
                 CoroutineScope(Dispatchers.IO).launch {
                     var updated = false
@@ -117,9 +128,18 @@ object ClipboardCaptureHelper {
             }
         }
 
+        val reason = lastError ?: when {
+            manualTrigger && capturedNew.isEmpty() && dedupedItems.isNotEmpty() ->
+                "Already in Library — moved to top."
+            manualTrigger && capturedNew.isEmpty() ->
+                "Nothing new on clipboard."
+            else -> null
+        }
+
         return ClipboardCaptureOutcome(
-            capturedItems = captured,
-            skippedReason = lastError ?: if (manualTrigger && captured.isEmpty()) "Nothing new on clipboard to capture." else null,
+            capturedItems = capturedNew,
+            deduplicatedCount = dedupedItems.size,
+            skippedReason = reason,
         )
     }
 
@@ -129,7 +149,7 @@ object ClipboardCaptureHelper {
         uri: Uri,
         description: ClipDescription,
         sourceTag: String,
-    ): LocalItem? {
+    ): IngestResult? {
         return runCatching {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
             if (bytes.isEmpty() || vault.isSelfGeneratedClipboardWrite(bytes)) return null
@@ -138,7 +158,7 @@ object ClipboardCaptureHelper {
                     description.getMimeType(idx).takeIf { it != "*/*" }
                 }
             val displayName = resolveName(context, uri) ?: guessFilename(mimeFromResolver)
-            vault.ingestBytes(
+            vault.ingestBytesWithStatus(
                 title = displayName,
                 bytes = bytes,
                 filenameHint = displayName,

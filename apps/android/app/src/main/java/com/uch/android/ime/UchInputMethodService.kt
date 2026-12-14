@@ -163,7 +163,7 @@ class UchInputMethodService :
                     manualTrigger = false,
                     onItemsEnriched = { android.os.Handler(mainLooper).post { refreshTick++ } },
                 )
-                if (res.capturedItems.isNotEmpty()) refreshTick++
+                if (res.anyChanged) refreshTick++
             }
         }
         cm.addPrimaryClipChangedListener(clipListener)
@@ -559,13 +559,13 @@ private fun GboardStyleImeSurface(
                         haptic()
                         capturePaused = !capturePaused
                         app.vault.isCapturePaused = capturePaused
-                        statusNotice = if (capturePaused) "Capture paused" else "Capture active"
+                        statusNotice = if (capturePaused) "Auto-save off" else "Auto-save on"
                     },
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         if (capturePaused) Icons.Default.PauseCircle else Icons.Default.PlayCircle,
-                        contentDescription = if (capturePaused) "Resume capture" else "Pause capture",
+                        contentDescription = if (capturePaused) "Turn auto-save on" else "Turn auto-save off",
                         tint = if (capturePaused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(19.dp),
                     )
@@ -984,8 +984,8 @@ private fun GboardLibraryPanel(
                 Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    if (isSecureField) "Password / secure field detected — UCH Library hidden (UX-07)."
-                    else "Keyboard Library locked in UCH Settings.",
+                    if (isSecureField) "Password field protected — Library hidden."
+                    else "Keyboard Library hidden in Settings.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -998,7 +998,7 @@ private fun GboardLibraryPanel(
             ElevatedCard(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "This app does not accept ${unsupportedFallbackItem.activeVersion?.mime ?: "this file"} directly from the keyboard (UX-06).",
+                        "This app doesn't accept ${unsupportedFallbackItem.activeVersion?.mime ?: "this file"} directly from the keyboard.",
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(

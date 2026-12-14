@@ -1,15 +1,28 @@
 package com.uch.android.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -17,13 +30,15 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -48,6 +63,8 @@ import com.uch.android.data.UchVaultDb
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+private enum class ToolKind { IMAGE, PDF, TEXT, MEDIA, ZIP }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ToolsScreen(
@@ -59,7 +76,18 @@ fun ToolsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var tab by remember { mutableIntStateOf(0) }
+
+    var activeTool by remember(initialItem?.id) {
+        mutableStateOf(
+            when (initialItem?.logicalType) {
+                "image" -> ToolKind.IMAGE
+                "pdf" -> ToolKind.PDF
+                "text", "rich_text", "table" -> ToolKind.TEXT
+                "video", "audio" -> ToolKind.MEDIA
+                else -> null
+            }
+        )
+    }
 
     // Image optimizer + OCR state
     val imageItems = remember(items) { items.filter { it.logicalType == "image" && it.state == "ready" } }
@@ -68,6 +96,7 @@ fun ToolsScreen(
     }
     var targetFormat by remember { mutableStateOf("image/webp") }
     var quality by remember { mutableFloatStateOf(80f) }
+    var showAdvancedImage by remember { mutableStateOf(false) }
     var maxDim by remember { mutableStateOf("1600") }
     var targetKb by remember { mutableStateOf("") }
     var imgResult by remember { mutableStateOf<ImageOptimizeResult?>(null) }
@@ -80,6 +109,7 @@ fun ToolsScreen(
         mutableStateOf(if (initId != null) setOf(initId) else emptySet())
     }
     var pdfInfo by remember { mutableStateOf<PdfInfoResult?>(null) }
+    var showAdvancedPdf by remember { mutableStateOf(false) }
     var pdfPagesSpec by remember { mutableStateOf("1") }
     var pdfRotateDeg by remember { mutableIntStateOf(0) }
     var pdfStripMeta by remember { mutableStateOf(true) }
@@ -91,7 +121,7 @@ fun ToolsScreen(
         val prefill = initialItem?.activeVersion?.takeIf {
             it.mime.startsWith("text/") || it.mime == "application/json"
         }?.let { vault.readBlobBytes(it).toString(Charsets.UTF_8) }
-        mutableStateOf(prefill ?: "Name\tFormula\tAmount\nAlice\t=CMD(\"calc\")\t0042\nBob\tOK\t150")
+        mutableStateOf(prefill ?: "Name\tRole\tAmount\nAlice\tDesign\t0042\nBob\tOps\t150")
     }
     var textOutput by remember { mutableStateOf("") }
 
@@ -108,33 +138,108 @@ fun ToolsScreen(
     var trimStartSec by remember { mutableStateOf("0") }
     var trimEndSec by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 12.dp) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Image & OCR") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("PDF Studio") })
-            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Text & CSV") })
-            Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text("Audio/Video") })
-            Tab(selected = tab == 4, onClick = { tab = 4 }, text = { Text("Safe ZIP") })
-        }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (activeTool == null) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Offline Tools", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Everything here runs privately on your phone without uploading files. Pick a task to get started:",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (tab == 0) {
-                item {
+            item {
+                ElevatedCard(onClick = { activeTool = ToolKind.IMAGE }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        leadingContent = { Icon(Icons.Default.Image, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("Shrink Images & Read Text (OCR)") },
+                        supportingContent = { Text("Compress photos to a smaller size or extract words from screenshots") },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+                    )
+                }
+            }
+
+            item {
+                ElevatedCard(onClick = { activeTool = ToolKind.PDF }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        leadingContent = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("Edit, Merge or Extract PDFs") },
+                        supportingContent = { Text("Combine PDFs, extract or rotate pages, remove hidden info, or turn images into PDF") },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+                    )
+                }
+            }
+
+            item {
+                ElevatedCard(onClick = { activeTool = ToolKind.TEXT }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        leadingContent = { Icon(Icons.Default.TableChart, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("Clean Text & Spreadsheets") },
+                        supportingContent = { Text("Tidy messy spacing or convert copied tables to CSV or JSON") },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+                    )
+                }
+            }
+
+            item {
+                ElevatedCard(onClick = { activeTool = ToolKind.MEDIA }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        leadingContent = { Icon(Icons.Default.Movie, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("Trim Video or Extract Audio") },
+                        supportingContent = { Text("Cut start/end times or save the audio track from a video") },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+                    )
+                }
+            }
+
+            item {
+                ElevatedCard(onClick = { activeTool = ToolKind.ZIP }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        leadingContent = { Icon(Icons.Default.FolderZip, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("Bundle Files into a ZIP") },
+                        supportingContent = { Text("Package items from your Library into one ZIP archive") },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+                    )
+                }
+            }
+        } else {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(onClick = { activeTool = null }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to all tools")
+                    }
+                    Text(
+                        when (activeTool!!) {
+                            ToolKind.IMAGE -> "Shrink Images & Read Text"
+                            ToolKind.PDF -> "PDF Studio"
+                            ToolKind.TEXT -> "Clean Text & Spreadsheets"
+                            ToolKind.MEDIA -> "Trim Audio & Video"
+                            ToolKind.ZIP -> "Bundle Safe ZIP"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
+            }
+
+            when (activeTool!!) {
+                ToolKind.IMAGE -> item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Image Optimizer & Offline OCR", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Runs 100% on-device. Strips EXIF/GPS tags and preserves original scan.",
+                                "Location GPS tags are automatically removed; your original photo stays untouched.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
 
                             if (imageItems.isEmpty()) {
-                                Text("Import an image into Library first.", style = MaterialTheme.typography.bodyMedium)
+                                Text("Add an image in the Library tab first.", style = MaterialTheme.typography.bodyMedium)
                             } else {
                                 imageItems.forEach { img ->
                                     FilterChip(
@@ -151,9 +256,16 @@ fun ToolsScreen(
                                 Text("Quality: ${quality.roundToInt()}%", style = MaterialTheme.typography.labelMedium)
                                 Slider(value = quality, onValueChange = { quality = it }, valueRange = 15f..100f)
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(value = maxDim, onValueChange = { maxDim = it }, modifier = Modifier.weight(1f), label = { Text("Max px") }, singleLine = true)
-                                    OutlinedTextField(value = targetKb, onValueChange = { targetKb = it }, modifier = Modifier.weight(1f), label = { Text("Target KB") }, singleLine = true)
+                                TextButton(onClick = { showAdvancedImage = !showAdvancedImage }) {
+                                    Text(if (showAdvancedImage) "Hide Size Limits" else "Target Size & Dimensions (Optional)")
+                                    Spacer(Modifier.size(4.dp))
+                                    Icon(if (showAdvancedImage) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+                                }
+                                AnimatedVisibility(visible = showAdvancedImage) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(value = maxDim, onValueChange = { maxDim = it }, modifier = Modifier.weight(1f), label = { Text("Max width/height (px)") }, singleLine = true)
+                                        OutlinedTextField(value = targetKb, onValueChange = { targetKb = it }, modifier = Modifier.weight(1f), label = { Text("Target max KB") }, singleLine = true)
+                                    }
                                 }
 
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -170,13 +282,13 @@ fun ToolsScreen(
                                                     targetBytes = targetKb.toLongOrNull()?.times(1000L),
                                                 )
                                                 imgResult = res
-                                                onMessage(if (res.targetMet) "Optimized locally: ${UchCoreUtils.formatBytes(res.outputBytes)}" else "Target unreachable under 15% floor.")
+                                                onMessage(if (res.targetMet) "Optimized locally: ${UchCoreUtils.formatBytes(res.outputBytes)}" else "Smallest possible size reached (${UchCoreUtils.formatBytes(res.outputBytes)}).")
                                             } catch (e: Exception) {
                                                 onMessage(e.message ?: "Image optimization failed")
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
-                                    ) { Text("Optimize") }
+                                    ) { Text("Shrink Image") }
 
                                     FilledTonalButton(
                                         onClick = {
@@ -191,7 +303,7 @@ fun ToolsScreen(
                                                 }
                                             }
                                         },
-                                    ) { Text("Offline OCR") }
+                                    ) { Text("Read Text") }
                                 }
 
                                 imgResult?.let { res ->
@@ -209,10 +321,10 @@ fun ToolsScreen(
                                             val item = imageItems.find { it.id == selectedImageId } ?: return@FilledTonalButton
                                             vault.addDerivedVersion(item.id, item.activeVersion?.id ?: item.originalVersionId, res.bytes, res.mime, "Optimized (${res.width}x${res.height})")
                                             onVaultChanged()
-                                            onMessage("Saved derived image version.")
+                                            onMessage("Saved new version to Library.")
                                         },
                                         modifier = Modifier.fillMaxWidth(),
-                                    ) { Text("Save Derived Version") }
+                                    ) { Text("Save to Library") }
                                 }
 
                                 ocrText?.let { txt ->
@@ -221,25 +333,22 @@ fun ToolsScreen(
                                     }
                                     FilledTonalButton(
                                         onClick = {
-                                            vault.ingestText("OCR Extracted Text", txt, "local_ocr", forceSensitive = false)
+                                            vault.ingestText("Extracted Text", txt, "local_ocr", forceSensitive = false)
                                             onVaultChanged()
-                                            onMessage("Saved OCR text to Library.")
+                                            onMessage("Saved extracted text to Library.")
                                         },
-                                    ) { Text("Save OCR Text to Library") }
+                                    ) { Text("Save Extracted Text") }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if (tab == 1) {
-                item {
+                ToolKind.PDF -> item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("PDF Studio (Inspect, Merge, Extract, Rotate, Strip)", style = MaterialTheme.typography.titleMedium)
                             if (pdfItems.isNotEmpty()) {
-                                Text("Select PDF(s):", style = MaterialTheme.typography.labelMedium)
+                                Text("Choose PDF(s):", style = MaterialTheme.typography.labelMedium)
                                 pdfItems.forEach { p ->
                                     val checked = p.id in selectedPdfIds
                                     FilterChip(
@@ -264,7 +373,7 @@ fun ToolsScreen(
                                                 .onSuccess { pdfInfo = it }
                                                 .onFailure { onMessage(it.message ?: "Inspect failed") }
                                         },
-                                    ) { Text("Inspect") }
+                                    ) { Text("Check Pages") }
                                     FilledTonalButton(
                                         enabled = primaryPdf != null,
                                         onClick = {
@@ -280,8 +389,8 @@ fun ToolsScreen(
                                 pdfInfo?.let { info ->
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AssistChip(onClick = {}, label = { Text("${info.pageCount} page(s)") })
-                                        if (info.hasSignatureMarkers) AssistChip(onClick = {}, label = { Text("SIGNATURE_RISK") })
-                                        if (info.isEncrypted) AssistChip(onClick = {}, label = { Text("Encrypted") })
+                                        if (info.hasSignatureMarkers) AssistChip(onClick = {}, label = { Text("Digitally Signed") })
+                                        if (info.isEncrypted) AssistChip(onClick = {}, label = { Text("Password Locked") })
                                     }
                                     info.previewThumbnail?.let { bmp ->
                                         Image(
@@ -306,53 +415,8 @@ fun ToolsScreen(
                                     ) { Text("Save Text to Library") }
                                 }
 
-                                OutlinedTextField(
-                                    value = pdfPagesSpec,
-                                    onValueChange = { pdfPagesSpec = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("Pages to extract (e.g. 1,3)") },
-                                    singleLine = true,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(0, 90, 180, 270).forEach { deg ->
-                                        FilterChip(selected = pdfRotateDeg == deg, onClick = { pdfRotateDeg = deg }, label = { Text("${deg}°") })
-                                    }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = pdfStripMeta, onCheckedChange = { pdfStripMeta = it })
-                                    Text("Strip PDF metadata (TR-16)", style = MaterialTheme.typography.bodySmall)
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = allowSigInvalidate, onCheckedChange = { allowSigInvalidate = it })
-                                    Text("Allow invalidating digital signature if present (TR-25)", style = MaterialTheme.typography.bodySmall)
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (selectedPdfIds.size >= 2) {
                                     Button(
-                                        enabled = primaryPdf != null,
-                                        onClick = {
-                                            val item = primaryPdf ?: return@Button
-                                            val ver = item.activeVersion ?: return@Button
-                                            val pages = pdfPagesSpec.split(",").mapNotNull { it.trim().toIntOrNull() }
-                                            runCatching {
-                                                MediaEngines.extractAndRotatePdfLocally(
-                                                    vault.readBlobBytes(ver),
-                                                    pages,
-                                                    pdfRotateDeg,
-                                                    pdfStripMeta,
-                                                    allowSigInvalidate,
-                                                )
-                                            }.onSuccess { out ->
-                                                vault.addDerivedVersion(item.id, ver.id, out, "application/pdf", "Extract pages=$pdfPagesSpec rot=$pdfRotateDeg")
-                                                onVaultChanged()
-                                                onMessage("Saved derived PDF (${UchCoreUtils.formatBytes(out.size.toLong())}).")
-                                            }.onFailure { onMessage(it.message ?: "Extract failed") }
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    ) { Text("Extract / Rotate") }
-
-                                    FilledTonalButton(
-                                        enabled = selectedPdfIds.size >= 2,
                                         onClick = {
                                             val selected = pdfItems.filter { it.id in selectedPdfIds }
                                             val bufs = selected.mapNotNull { it.activeVersion?.let { v -> vault.readBlobBytes(v) } }
@@ -364,24 +428,79 @@ fun ToolsScreen(
                                                 }
                                                 .onFailure { onMessage(it.message ?: "Merge failed") }
                                         },
-                                    ) { Text("Merge (${selectedPdfIds.size})") }
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("Merge ${selectedPdfIds.size} Selected PDFs") }
                                 }
 
-                                FilledTonalButton(
-                                    enabled = primaryPdf != null,
-                                    onClick = {
-                                        val item = primaryPdf ?: return@FilledTonalButton
-                                        val ver = item.activeVersion ?: return@FilledTonalButton
-                                        runCatching { MediaEngines.stripPdfMetadataLocally(vault.readBlobBytes(ver), allowSigInvalidate) }
-                                            .onSuccess { out ->
-                                                vault.addDerivedVersion(item.id, ver.id, out, "application/pdf", "Stripped PDF metadata")
-                                                onVaultChanged()
-                                                onMessage("Stripped metadata into new derived PDF version.")
+                                TextButton(onClick = { showAdvancedPdf = !showAdvancedPdf }) {
+                                    Text(if (showAdvancedPdf) "Hide Page & Privacy Tools" else "Extract Pages, Rotate & Remove Metadata")
+                                    Spacer(Modifier.size(4.dp))
+                                    Icon(if (showAdvancedPdf) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+                                }
+
+                                AnimatedVisibility(visible = showAdvancedPdf) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = pdfPagesSpec,
+                                            onValueChange = { pdfPagesSpec = it },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            label = { Text("Pages to keep (e.g. 1,3)") },
+                                            singleLine = true,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(0, 90, 180, 270).forEach { deg ->
+                                                FilterChip(selected = pdfRotateDeg == deg, onClick = { pdfRotateDeg = deg }, label = { Text("${deg}°") })
                                             }
-                                            .onFailure { onMessage(it.message ?: "Strip failed") }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text("Strip PDF Metadata Only") }
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = pdfStripMeta, onCheckedChange = { pdfStripMeta = it })
+                                            Text("Remove hidden author/app metadata", style = MaterialTheme.typography.bodySmall)
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = allowSigInvalidate, onCheckedChange = { allowSigInvalidate = it })
+                                            Text("Allow editing signed PDFs (breaks digital signature)", style = MaterialTheme.typography.bodySmall)
+                                        }
+                                        Button(
+                                            enabled = primaryPdf != null,
+                                            onClick = {
+                                                val item = primaryPdf ?: return@Button
+                                                val ver = item.activeVersion ?: return@Button
+                                                val pages = pdfPagesSpec.split(",").mapNotNull { it.trim().toIntOrNull() }
+                                                runCatching {
+                                                    MediaEngines.extractAndRotatePdfLocally(
+                                                        vault.readBlobBytes(ver),
+                                                        pages,
+                                                        pdfRotateDeg,
+                                                        pdfStripMeta,
+                                                        allowSigInvalidate,
+                                                    )
+                                                }.onSuccess { out ->
+                                                    vault.addDerivedVersion(item.id, ver.id, out, "application/pdf", "Extract pages=$pdfPagesSpec rot=$pdfRotateDeg")
+                                                    onVaultChanged()
+                                                    onMessage("Saved edited PDF (${UchCoreUtils.formatBytes(out.size.toLong())}).")
+                                                }.onFailure { onMessage(it.message ?: "Edit failed") }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { Text("Apply Page & Rotation Edits") }
+                                        FilledTonalButton(
+                                            enabled = primaryPdf != null,
+                                            onClick = {
+                                                val item = primaryPdf ?: return@FilledTonalButton
+                                                val ver = item.activeVersion ?: return@FilledTonalButton
+                                                runCatching { MediaEngines.stripPdfMetadataLocally(vault.readBlobBytes(ver), allowSigInvalidate) }
+                                                    .onSuccess { out ->
+                                                        vault.addDerivedVersion(item.id, ver.id, out, "application/pdf", "Removed hidden metadata")
+                                                        onVaultChanged()
+                                                        onMessage("Saved clean PDF version.")
+                                                    }
+                                                    .onFailure { onMessage(it.message ?: "Failed") }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { Text("Strip Hidden Metadata Only") }
+                                    }
+                                }
+                            } else {
+                                Text("Add a PDF in the Library tab first, or combine your saved images below.", style = MaterialTheme.typography.bodyMedium)
                             }
 
                             FilledTonalButton(
@@ -396,26 +515,23 @@ fun ToolsScreen(
                                     }.onFailure { onMessage(it.message ?: "Images-to-PDF failed") }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { Text("Convert All Library Images -> Multi-Page PDF") }
+                            ) { Text("Combine Library Images into 1 PDF") }
                         }
                     }
                 }
-            }
 
-            if (tab == 2) {
-                item {
+                ToolKind.TEXT -> item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Text & Formula-Safe Table Lab", style = MaterialTheme.typography.titleMedium)
                             OutlinedTextField(
                                 value = textInput,
                                 onValueChange = { textInput = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 minLines = 5,
-                                label = { Text("Input text or TSV/CSV") },
+                                label = { Text("Paste text or spreadsheet rows") },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { textOutput = UchCoreUtils.transformText(textInput, "normalize_whitespace") }) { Text("Clean Text") }
+                                Button(onClick = { textOutput = UchCoreUtils.transformText(textInput, "normalize_whitespace") }) { Text("Tidy Text") }
                                 FilledTonalButton(onClick = { textOutput = UchCoreUtils.convertTable(textInput, toJson = false) }) { Text("Safe CSV") }
                                 FilledTonalButton(onClick = { textOutput = UchCoreUtils.convertTable(textInput, toJson = true) }) { Text("JSON") }
                             }
@@ -425,31 +541,28 @@ fun ToolsScreen(
                                 }
                                 FilledTonalButton(
                                     onClick = {
-                                        vault.ingestText("Transformed Output", textOutput, "local_tool")
+                                        vault.ingestText("Cleaned Output", textOutput, "local_tool")
                                         onVaultChanged()
-                                        onMessage("Saved transformed output to Library.")
+                                        onMessage("Saved output to Library.")
                                     },
-                                ) { Text("Save Output to Library") }
+                                ) { Text("Save to Library") }
                             }
                         }
                     }
                 }
-            }
 
-            if (tab == 3) {
-                item {
+                ToolKind.MEDIA -> item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("On-Device Video/Audio Trim & Audio Extract (TR-07, TR-08)", style = MaterialTheme.typography.titleMedium)
                             if (mediaItems.isEmpty()) {
-                                Text("Import an MP4 video or M4A audio file into Library first.", style = MaterialTheme.typography.bodyMedium)
+                                Text("Add a video or audio clip in the Library tab first.", style = MaterialTheme.typography.bodyMedium)
                             } else {
                                 mediaItems.forEach { m ->
                                     FilterChip(selected = selectedMediaId == m.id, onClick = { selectedMediaId = m.id }, label = { Text(m.title) })
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(value = trimStartSec, onValueChange = { trimStartSec = it }, modifier = Modifier.weight(1f), label = { Text("Start (sec)") }, singleLine = true)
-                                    OutlinedTextField(value = trimEndSec, onValueChange = { trimEndSec = it }, modifier = Modifier.weight(1f), label = { Text("End (sec, optional)") }, singleLine = true)
+                                    OutlinedTextField(value = trimStartSec, onValueChange = { trimStartSec = it }, modifier = Modifier.weight(1f), label = { Text("Start (seconds)") }, singleLine = true)
+                                    OutlinedTextField(value = trimEndSec, onValueChange = { trimEndSec = it }, modifier = Modifier.weight(1f), label = { Text("End (optional)") }, singleLine = true)
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
@@ -467,11 +580,11 @@ fun ToolsScreen(
                                             }.onSuccess { out ->
                                                 vault.addDerivedVersion(item.id, ver.id, out, "video/mp4", "Trimmed ${trimStartSec}s-${trimEndSec.ifBlank { "end" }}")
                                                 onVaultChanged()
-                                                onMessage("Trimmed media saved (${UchCoreUtils.formatBytes(out.size.toLong())}).")
+                                                onMessage("Saved trimmed clip (${UchCoreUtils.formatBytes(out.size.toLong())}).")
                                             }.onFailure { onMessage(it.message ?: "Media trim failed") }
                                         },
                                         modifier = Modifier.weight(1f),
-                                    ) { Text("Trim Media") }
+                                    ) { Text("Trim Clip") }
                                     FilledTonalButton(
                                         onClick = {
                                             val item = mediaItems.find { it.id == selectedMediaId } ?: return@FilledTonalButton
@@ -487,23 +600,24 @@ fun ToolsScreen(
                                             }.onSuccess { out ->
                                                 vault.ingestBytes("${item.title}.m4a", out, "${item.title}.m4a", "local_tool")
                                                 onVaultChanged()
-                                                onMessage("Extracted audio track (${UchCoreUtils.formatBytes(out.size.toLong())}).")
+                                                onMessage("Saved audio track (${UchCoreUtils.formatBytes(out.size.toLong())}).")
                                             }.onFailure { onMessage(it.message ?: "Audio extract failed") }
                                         },
-                                    ) { Text("Extract Audio") }
+                                    ) { Text("Save Audio Only") }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if (tab == 4) {
-                item {
+                ToolKind.ZIP -> item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Safe Archive Packager (TR-17)", style = MaterialTheme.typography.titleMedium)
-                            Text("Packages ready Library items into a sanitized ZIP with path-traversal and collision guards.", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "Packages your latest Library items into a clean, safe ZIP file on your phone.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             Button(
                                 enabled = items.any { it.state == "ready" },
                                 onClick = {
@@ -515,7 +629,7 @@ fun ToolsScreen(
                                     onMessage("Created ZIP (${UchCoreUtils.formatBytes(zipBytes.size.toLong())}) with ${entries.size} files.")
                                 },
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { Text("Bundle Ready Items into Safe ZIP") }
+                            ) { Text("Create ZIP Bundle") }
                         }
                     }
                 }

@@ -13,8 +13,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.PauseCircle
@@ -22,13 +29,19 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -75,7 +88,7 @@ class MainActivity : ComponentActivity() {
                 manualTrigger = false,
                 onItemsEnriched = { runOnUiThread { incomingItemsTick.intValue++ } },
             )
-            if (outcome.capturedItems.isNotEmpty()) {
+            if (outcome.anyChanged) {
                 incomingItemsTick.intValue++
             }
         }
@@ -120,9 +133,11 @@ class MainActivity : ComponentActivity() {
                 manualTrigger = false,
                 onItemsEnriched = { runOnUiThread { incomingItemsTick.intValue++ } },
             )
-            if (outcome.capturedItems.isNotEmpty()) {
+            if (outcome.anyChanged) {
                 incomingItemsTick.intValue++
-                pendingToastMessage = "Captured ${outcome.capturedItems.size} clip(s) from clipboard."
+            }
+            if (outcome.capturedItems.isNotEmpty()) {
+                pendingToastMessage = "Saved ${outcome.capturedItems.size} new clip(s) from clipboard."
             }
         }
     }
@@ -156,13 +171,17 @@ class MainActivity : ComponentActivity() {
                     }
                 } else if (!sharedText.isNullOrBlank()) {
                     try {
-                        val item = app.vault.ingestText(null, sharedText, "share_intent", htmlText = sharedHtml)
-                        pendingToastMessage = "Saved shared \"${item.title}\"."
+                        val res = app.vault.ingestTextWithStatus(null, sharedText, "share_intent", htmlText = sharedHtml)
+                        pendingToastMessage = if (res.deduplicated) {
+                            "Already in Library — moved to top."
+                        } else {
+                            "Saved shared \"${res.item.title}\"."
+                        }
                         incomingItemsTick.intValue++
-                        if (item.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
+                        if (res.item.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
                             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                 LinkPreviewFetcher.fetchPublicPreview(sharedText.trim())?.let { prev ->
-                                    app.vault.updateLinkPreview(item.id, prev)
+                                    app.vault.updateLinkPreview(res.item.id, prev)
                                     runOnUiThread { incomingItemsTick.intValue++ }
                                 }
                             }
@@ -274,6 +293,7 @@ private fun UchMainApp(
     var vaultLocked by remember { mutableStateOf(app.vault.isVaultLocked) }
     var accountEmail by remember { mutableStateOf(app.vault.accountEmail) }
     var toolsInitialItem by remember { mutableStateOf<LocalItem?>(null) }
+    var showHelpSheet by remember { mutableStateOf(false) }
 
     val items = remember(refreshTick, externalRefreshTick) {
         app.vault.listItems(includeTrashed = true)
@@ -338,9 +358,11 @@ private fun UchMainApp(
             manualTrigger = true,
             onItemsEnriched = { refreshTick++ },
         )
-        if (outcome.capturedItems.isNotEmpty()) {
+        if (outcome.anyChanged) {
             refreshTick++
-            showMessage("Captured ${outcome.capturedItems.size} item(s) from clipboard.")
+        }
+        if (outcome.capturedItems.isNotEmpty()) {
+            showMessage("Saved ${outcome.capturedItems.size} item(s) to Library.")
         } else if (outcome.skippedReason != null) {
             showMessage(outcome.skippedReason)
         }
@@ -350,23 +372,55 @@ private fun UchMainApp(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text("Universal Content Hub") },
+                title = {
+                    Column {
+                        Text("Universal Content Hub", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "Private clipboard, file tools & sharing",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
                 actions = {
                     AssistChip(
                         onClick = {
                             capturePaused = !capturePaused
                             app.vault.isCapturePaused = capturePaused
-                            showMessage(if (capturePaused) "Capture paused." else "Capture active.")
+                            showMessage(
+                                if (capturePaused) {
+                                    "Auto-Save Off — new copies won't be saved. Existing items stay safe."
+                                } else {
+                                    "Auto-Save On — copied clips in UCH & Keyboard are saved."
+                                }
+                            )
                         },
                         leadingIcon = {
                             Icon(
-                                if (capturePaused) Icons.Default.PlayCircle else Icons.Default.PauseCircle,
-                                contentDescription = null,
+                                if (capturePaused) Icons.Default.PauseCircle else Icons.Default.PlayCircle,
+                                contentDescription = "Toggle clipboard auto-save",
                             )
                         },
-                        label = { Text(if (capturePaused) "Paused" else "Active") },
-                        modifier = Modifier.padding(end = 8.dp),
+                        label = { Text(if (capturePaused) "Auto-Save Off" else "Auto-Save On") },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = if (capturePaused) {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            labelColor = if (capturePaused) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                        ),
                     )
+                    IconButton(onClick = { showHelpSheet = true }) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.HelpOutline,
+                            contentDescription = "How Universal Content Hub works",
+                        )
+                    }
                 },
             )
         },
@@ -387,14 +441,14 @@ private fun UchMainApp(
                 NavigationBarItem(
                     selected = navIndex == 2,
                     onClick = { navIndex = 2 },
-                    icon = { Icon(Icons.Default.Share, contentDescription = "Shares") },
-                    label = { Text("Shares") },
+                    icon = { Icon(Icons.Default.Share, contentDescription = "Share") },
+                    label = { Text("Share") },
                 )
                 NavigationBarItem(
                     selected = navIndex == 3,
                     onClick = { navIndex = 3 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Keyboard") },
+                    label = { Text("Settings") },
                 )
             }
         },
@@ -410,17 +464,20 @@ private fun UchMainApp(
                     onPasteFromClipboard = { pasteFromAndroidClipboard() },
                     onImportFile = { openDocumentLauncher.launch(arrayOf("*/*")) },
                     onSaveTextClip = { title, body, force ->
-                        val saved = app.vault.ingestText(title.ifBlank { null }, body, "manual_paste", force)
+                        val res = app.vault.ingestTextWithStatus(title.ifBlank { null }, body, "manual_paste", force)
                         refreshTick++
-                        if (saved.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
+                        if (res.item.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
                             scope.launch {
                                 LinkPreviewFetcher.fetchPublicPreview(body.trim())?.let { prev ->
-                                    app.vault.updateLinkPreview(saved.id, prev)
+                                    app.vault.updateLinkPreview(res.item.id, prev)
                                     refreshTick++
                                 }
                             }
                         }
-                        showMessage("Saved \"${saved.title}\" locally.")
+                        showMessage(
+                            if (res.deduplicated) "Already in Library — moved to top."
+                            else "Saved \"${res.item.title}\" locally."
+                        )
                     },
                     onRefreshLinkPreview = { item ->
                         val ver = item.activeVersion ?: return@LibraryScreen
@@ -542,6 +599,42 @@ private fun UchMainApp(
                     onExportManifest = onExportManifest,
                     onMessage = { showMessage(it) },
                 )
+            }
+        }
+    }
+
+    if (showHelpSheet) {
+        ModalBottomSheet(onDismissRequest = { showHelpSheet = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("What is Universal Content Hub?", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "One private place for everything you copy, import, convert, and share.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(tonalElevation = 1.dp, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (capturePaused) "Auto-Save is currently OFF" else "Auto-Save is currently ON",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "• Auto-Save On: Automatically saves text, links, images, and GIFs you copy while using UCH or the UCH Keyboard. Duplicate copies are automatically merged.\n• Auto-Save Off: Pauses automatic saving when copying sensitive things. Nothing already saved is deleted.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Text("• Library: Search saved clips, links, photos, videos, audio, and PDFs.", style = MaterialTheme.typography.bodyMedium)
+                Text("• Tools: Shrink images, read text from photos (OCR), edit PDFs, and bundle ZIPs offline.", style = MaterialTheme.typography.bodyMedium)
+                Text("• Share: Send files with a 1-time code or publish a trackable web link.", style = MaterialTheme.typography.bodyMedium)
+                Text("• Keyboard (in Settings): Enable UCH Keyboard to paste saved items right inside WhatsApp, Slack, or Gmail.", style = MaterialTheme.typography.bodyMedium)
+                Button(onClick = { showHelpSheet = false }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Got it")
+                }
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
