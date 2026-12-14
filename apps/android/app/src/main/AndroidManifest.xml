@@ -38,6 +38,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ime.VoiceInputActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- UCH System Keyboard / IME (UX-04..UX-07) -->
         <service
             android:name=".ime.UchInputMethodService"

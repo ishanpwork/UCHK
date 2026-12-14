@@ -85,9 +85,9 @@ export async function buildApp(options: BuildAppOptions): Promise<{ app: Fastify
     const bytes = fs.readFileSync(apkCandidatePath);
     const host = req.headers.host ?? 'localhost:4000';
     return {
-      version_name: '0.3.2',
-      version_code: 6,
-      release_notes: 'Progressive disclosure UI/UX, Auto-Save On/Off clarity & help guide, automatic clipboard & library deduplication.',
+      version_name: '0.4.0',
+      version_code: 7,
+      release_notes: 'Gboard-grade UCH Keyboard: bigger Pixel sizing (Compact/Normal/Tall), Swipe-to-Type (Glide) with glowing trail, live 3-slot suggestions & auto-correct, key popups & accent ribbons, categorized Emoji picker, Voice Dictation, One-Handed mode, plus upgraded Search/Templates/Clipboard Hub.',
       sha256: sha256Hex(bytes),
       apk_url: `http://${host}/v1/app/android/apk`,
     };
