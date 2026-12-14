@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Universal Content Hub</string>
+    <string name="ime_name">UCH Keyboard &amp; Library</string>
+    <string name="ime_subtype_en">English (US) — UCH</string>
+</resources>

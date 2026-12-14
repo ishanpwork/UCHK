@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Universal Content Hub — Capture Extension",
+  "version": "0.1.0",
+  "description": "Minimal-permission capture of selected text, links, and current tab into your UCH library (UX-12).",
+  "permissions": ["contextMenus", "storage", "activeTab"],
+  "host_permissions": ["http://localhost:4000/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Universal Content Hub"
+  }
+}

@@ -1,0 +1,21 @@
+node_modules
+dist
+/data
+/services/api/data
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+
+# Android build & local artifacts (APK distributed via GitHub Releases)
+apps/android/.gradle
+apps/android/local.properties
+apps/android/app/build
+apps/android/build
+apps/android/*.apk
+apps/android/*.sha256
+*.keystore
+*.jks
