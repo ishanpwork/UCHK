@@ -83,6 +83,7 @@ fun SettingsScreen(
     var serverUrl by remember { mutableStateOf(vault.apiOrigin) }
     var email by remember { mutableStateOf(accountEmail ?: "") }
     var e2eeEnabled by remember { mutableStateOf(vault.e2eeEnabled) }
+    var autoLinkPreviews by remember { mutableStateOf(vault.autoFetchLinkPreviews) }
     var showRecoveryKey by remember { mutableStateOf(false) }
 
     // Workspaces state
@@ -219,6 +220,13 @@ fun SettingsScreen(
                             Text("Hides saved clips inside the phone keyboard (UX-07)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = vaultLocked, onCheckedChange = onToggleVaultLocked)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-Fetch Public Link Previews")
+                            Text("Fetches titles & descriptions for public URLs; private/local URLs blocked (IN-09)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = autoLinkPreviews, onCheckedChange = { autoLinkPreviews = it; vault.autoFetchLinkPreviews = it })
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {

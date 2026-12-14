@@ -1,7 +1,6 @@
 package com.uch.android
 
 import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -43,19 +42,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.uch.android.core.LinkPreviewFetcher
 import com.uch.android.core.UchCoreUtils
+import com.uch.android.data.ClipboardCaptureHelper
 import com.uch.android.data.LocalItem
 import com.uch.android.ui.screens.LibraryScreen
 import com.uch.android.ui.screens.SettingsScreen
 import com.uch.android.ui.screens.SharesScreen
 import com.uch.android.ui.screens.ToolsScreen
 import com.uch.android.ui.theme.UchTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val incomingItemsTick = mutableIntStateOf(0)
     private var pendingToastMessage by mutableStateOf<String?>(null)
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,6 +66,20 @@ class MainActivity : ComponentActivity() {
         handleIncomingShareIntent(intent)
 
         val app = application as UchApplication
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+            val outcome = ClipboardCaptureHelper.captureFromClipboard(
+                context = this,
+                vault = app.vault,
+                sourceTag = "clipboard_auto",
+                manualTrigger = false,
+                onItemsEnriched = { runOnUiThread { incomingItemsTick.intValue++ } },
+            )
+            if (outcome.capturedItems.isNotEmpty()) {
+                incomingItemsTick.intValue++
+            }
+        }
+        cm.addPrimaryClipChangedListener(clipListener)
 
         setContent {
             UchTheme {
@@ -75,6 +92,32 @@ class MainActivity : ComponentActivity() {
                     onShareItem = { item -> shareItemViaAndroid(app, item) },
                     onExportManifest = { exportManifestViaAndroid(app) },
                 )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        clipListener?.let {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.removePrimaryClipChangedListener(it)
+        }
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            val app = application as UchApplication
+            val outcome = ClipboardCaptureHelper.captureFromClipboard(
+                context = this,
+                vault = app.vault,
+                sourceTag = "clipboard_focus",
+                manualTrigger = false,
+                onItemsEnriched = { runOnUiThread { incomingItemsTick.intValue++ } },
+            )
+            if (outcome.capturedItems.isNotEmpty()) {
+                incomingItemsTick.intValue++
+                pendingToastMessage = "Captured ${outcome.capturedItems.size} clip(s) from clipboard."
             }
         }
     }
@@ -98,6 +141,7 @@ class MainActivity : ComponentActivity() {
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val sharedHtml = intent.getStringExtra(Intent.EXTRA_HTML_TEXT)
                 val streamUri = getParcelableUri(intent)
                 if (streamUri != null) {
                     val item = importUriIntoVault(app, streamUri, "share_intent")
@@ -107,9 +151,17 @@ class MainActivity : ComponentActivity() {
                     }
                 } else if (!sharedText.isNullOrBlank()) {
                     try {
-                        val item = app.vault.ingestText(null, sharedText, "share_intent")
-                        pendingToastMessage = "Saved shared text \"${item.title}\"."
+                        val item = app.vault.ingestText(null, sharedText, "share_intent", htmlText = sharedHtml)
+                        pendingToastMessage = "Saved shared \"${item.title}\"."
                         incomingItemsTick.intValue++
+                        if (item.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
+                            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                                LinkPreviewFetcher.fetchPublicPreview(sharedText.trim())?.let { prev ->
+                                    app.vault.updateLinkPreview(item.id, prev)
+                                    runOnUiThread { incomingItemsTick.intValue++ }
+                                }
+                            }
+                        }
                     } catch (e: SecurityException) {
                         pendingToastMessage = "Sensitive clip suppressed: ${e.message}"
                     }
@@ -149,7 +201,8 @@ class MainActivity : ComponentActivity() {
         return try {
             val filename = resolveDisplayName(uri) ?: "imported_file"
             val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-            app.vault.ingestBytes(filename, bytes, filename, sourceType)
+            val mimeHint = contentResolver.getType(uri)
+            app.vault.ingestBytes(filename, bytes, filename, sourceType, declaredMimeHint = mimeHint)
         } catch (_: Exception) {
             pendingToastMessage = "Selected URI could not be read; please reselect the file (IN-07)."
             null
@@ -245,38 +298,46 @@ private fun UchMainApp(
         }
     }
 
-    fun copyTextToClipboard(text: String, label: String) {
+    fun copyTextToClipboard(text: String, label: String, htmlText: String? = null) {
         val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         app.vault.markInternalClipboardWrite(text)
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        showMessage("Copied $label to clipboard (OUT-01).")
+        val clip = if (!htmlText.isNullOrBlank()) {
+            ClipData.newHtmlText(label, text, htmlText)
+        } else {
+            ClipData.newPlainText(label, text)
+        }
+        cm.setPrimaryClip(clip)
+        showMessage(if (htmlText != null) "Copied formatted & plain text (OUT-01)." else "Copied $label to clipboard (OUT-01).")
+    }
+
+    fun copyMediaToClipboard(item: LocalItem) {
+        val ver = item.activeVersion ?: return
+        val bytes = app.vault.readBlobBytes(ver)
+        val src = app.vault.getBlobFile(ver)
+        if (!src.exists()) return
+        val dir = File(app.cacheDir, "shared").apply { mkdirs() }
+        val dst = File(dir, UchCoreUtils.sanitizeFilename(item.title))
+        src.copyTo(dst, overwrite = true)
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", dst)
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        app.vault.markInternalClipboardWrite(bytes)
+        cm.setPrimaryClip(ClipData.newUri(app.contentResolver, item.title, uri))
+        showMessage("Copied ${item.logicalType} URI to clipboard.")
     }
 
     fun pasteFromAndroidClipboard() {
-        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = cm.primaryClip
-        if (clip == null || clip.itemCount == 0) {
-            showMessage("Clipboard is empty.")
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val isSensitive = clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
-            if (isSensitive) {
-                showMessage("OS marked clipboard content as sensitive; skipped capture (IN-03).")
-                return
-            }
-        }
-        val text = clip.getItemAt(0).coerceToText(app).toString()
-        if (text.isBlank() || app.vault.isSelfGeneratedClipboardWrite(text)) {
-            showMessage("Nothing new to capture.")
-            return
-        }
-        try {
-            val saved = app.vault.ingestText(null, text, "clipboard")
+        val outcome = ClipboardCaptureHelper.captureFromClipboard(
+            context = app,
+            vault = app.vault,
+            sourceTag = "clipboard_manual",
+            manualTrigger = true,
+            onItemsEnriched = { refreshTick++ },
+        )
+        if (outcome.capturedItems.isNotEmpty()) {
             refreshTick++
-            showMessage("Captured \"${saved.title}\" from clipboard.")
-        } catch (e: SecurityException) {
-            showMessage("Sensitive pattern suppressed: ${e.message}")
+            showMessage("Captured ${outcome.capturedItems.size} item(s) from clipboard.")
+        } else if (outcome.skippedReason != null) {
+            showMessage(outcome.skippedReason)
         }
     }
 
@@ -346,7 +407,29 @@ private fun UchMainApp(
                     onSaveTextClip = { title, body, force ->
                         val saved = app.vault.ingestText(title.ifBlank { null }, body, "manual_paste", force)
                         refreshTick++
+                        if (saved.logicalType == "url" && app.vault.autoFetchLinkPreviews) {
+                            scope.launch {
+                                LinkPreviewFetcher.fetchPublicPreview(body.trim())?.let { prev ->
+                                    app.vault.updateLinkPreview(saved.id, prev)
+                                    refreshTick++
+                                }
+                            }
+                        }
                         showMessage("Saved \"${saved.title}\" locally.")
+                    },
+                    onRefreshLinkPreview = { item ->
+                        val ver = item.activeVersion ?: return@LibraryScreen
+                        val url = app.vault.readBlobBytes(ver).toString(Charsets.UTF_8).trim()
+                        scope.launch {
+                            val prev = LinkPreviewFetcher.fetchPublicPreview(url)
+                            if (prev != null) {
+                                app.vault.updateLinkPreview(item.id, prev)
+                                refreshTick++
+                                showMessage("Updated link preview.")
+                            } else {
+                                showMessage("Link preview blocked (private/local URL) or unreachable.")
+                            }
+                        }
                     },
                     onSaveSnippet = { title, template ->
                         app.vault.saveSnippet(title, template)
@@ -361,9 +444,14 @@ private fun UchMainApp(
                             showMessage(e.message ?: "Fill all placeholders first")
                         }
                     },
-                    onCopyItem = { item ->
+                    onCopyItem = { item, preferPlain ->
                         val ver = item.activeVersion ?: return@LibraryScreen
-                        copyTextToClipboard(app.vault.readBlobBytes(ver).toString(Charsets.UTF_8), item.title)
+                        if (ver.mime.startsWith("text/") || ver.mime == "application/json") {
+                            val txt = app.vault.readBlobBytes(ver).toString(Charsets.UTF_8)
+                            copyTextToClipboard(txt, item.title, htmlText = if (preferPlain) null else item.htmlText)
+                        } else {
+                            copyMediaToClipboard(item)
+                        }
                     },
                     onShareViaAndroid = onShareItem,
                     onSyncItem = { item ->

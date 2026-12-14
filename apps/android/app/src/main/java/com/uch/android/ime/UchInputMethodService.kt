@@ -4,8 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.inputmethodservice.InputMethodService
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.text.InputType
 import android.view.HapticFeedbackConstants
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
@@ -56,6 +59,7 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
@@ -106,6 +110,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.uch.android.MainActivity
 import com.uch.android.UchApplication
 import com.uch.android.core.UchCoreUtils
+import com.uch.android.data.ClipboardCaptureHelper
 import com.uch.android.data.LocalItem
 import com.uch.android.data.LocalSnippet
 import com.uch.android.ui.theme.UchTheme
@@ -140,11 +145,28 @@ class UchInputMethodService :
     private var acceptedMimes by mutableStateOf<List<String>>(emptyList())
     private var imeActionType by mutableIntStateOf(EditorInfo.IME_ACTION_UNSPECIFIED)
     private var shouldAutoCap by mutableStateOf(true)
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     override fun onCreate() {
         super.onCreate()
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+
+        val app = application as UchApplication
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+            if (!isSecureField && !app.vault.isCapturePaused) {
+                val res = ClipboardCaptureHelper.captureFromClipboard(
+                    context = this,
+                    vault = app.vault,
+                    sourceTag = "ime_clipboard_auto",
+                    manualTrigger = false,
+                    onItemsEnriched = { android.os.Handler(mainLooper).post { refreshTick++ } },
+                )
+                if (res.capturedItems.isNotEmpty()) refreshTick++
+            }
+        }
+        cm.addPrimaryClipChangedListener(clipListener)
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -155,6 +177,17 @@ class UchInputMethodService :
         imeActionType = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
         val before = currentInputConnection?.getTextBeforeCursor(4, 0)?.toString().orEmpty()
         shouldAutoCap = !isSecureField && (before.isEmpty() || before.endsWith(". ") || before.endsWith("\n"))
+
+        val app = application as UchApplication
+        if (!isSecureField && !app.vault.isCapturePaused) {
+            ClipboardCaptureHelper.captureFromClipboard(
+                context = this,
+                vault = app.vault,
+                sourceTag = "ime_clipboard_open",
+                manualTrigger = false,
+                onItemsEnriched = { android.os.Handler(mainLooper).post { refreshTick++ } },
+            )
+        }
         refreshTick++
     }
 
@@ -164,6 +197,10 @@ class UchInputMethodService :
     }
 
     override fun onDestroy() {
+        clipListener?.let {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.removePrimaryClipChangedListener(it)
+        }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         super.onDestroy()
@@ -366,15 +403,18 @@ private fun GboardStyleImeSurface(
         allItems.filter {
             when (libFilter) {
                 "pinned" -> it.isPinned
-                "text" -> it.logicalType == "text" || it.logicalType == "url"
-                "files" -> it.logicalType != "text" && it.logicalType != "url"
+                "text" -> it.logicalType == "text" || it.logicalType == "rich_text" || it.logicalType == "table"
+                "url" -> it.logicalType == "url"
+                "image" -> it.logicalType == "image"
+                "media" -> it.logicalType == "audio" || it.logicalType == "video"
+                "files" -> it.logicalType == "pdf" || it.logicalType == "archive" || it.logicalType == "binary"
                 else -> true
             }
         }
     }
 
     val latestQuickClip = remember(allItems) {
-        allItems.firstOrNull { it.logicalType == "text" || it.logicalType == "url" }
+        allItems.firstOrNull { it.logicalType == "text" || it.logicalType == "url" || it.logicalType == "rich_text" }
     }
 
     // Smooth hold-to-delete Backspace (Gboard behavior)
@@ -992,7 +1032,10 @@ private fun GboardLibraryPanel(
             listOf(
                 "all" to "All",
                 "pinned" to "Pinned",
-                "text" to "Text/Links",
+                "text" to "Text",
+                "url" to "Links",
+                "image" to "Images/GIF",
+                "media" to "Audio/Video",
                 "files" to "Files",
                 "snippets" to "Snippets",
             ).forEach { (key, label) ->
@@ -1043,6 +1086,8 @@ private fun GboardLibraryPanel(
                 items(items.take(30), key = { it.id }) { item ->
                     val ver = item.activeVersion
                     val isImage = ver?.mime?.startsWith("image/") == true && ver.mime != "image/svg+xml"
+                    val isVideo = ver?.mime?.startsWith("video/") == true
+                    val isAudio = ver?.mime?.startsWith("audio/") == true
                     ElevatedCard(onClick = { onItemTap(item) }, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -1051,7 +1096,7 @@ private fun GboardLibraryPanel(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    item.title,
+                                    item.linkPreview?.title ?: item.title,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.titleSmall,
@@ -1067,11 +1112,45 @@ private fun GboardLibraryPanel(
                                 }
                             }
 
-                            if (isImage && ver != null) {
+                            if (item.logicalType == "url" && item.linkPreview != null) {
+                                Text(
+                                    item.linkPreview.domain,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    item.linkPreview.description ?: item.linkPreview.url,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else if (isImage && ver != null) {
                                 val thumb = remember(ver.id) {
                                     val b = app.vault.readBlobBytes(ver)
                                     BitmapFactory.decodeByteArray(b, 0, b.size)
                                 }
+                                if (thumb != null) {
+                                    Box {
+                                        Image(
+                                            bitmap = thumb.asImageBitmap(),
+                                            contentDescription = item.title,
+                                            modifier = Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(6.dp)),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                        if (ver.mime == "image/gif") {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                shape = RoundedCornerShape(4.dp),
+                                                modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp),
+                                            ) {
+                                                Text("GIF", fontSize = 9.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (isVideo && ver != null) {
+                                val thumb = remember(ver.id) { extractImeVideoThumb(app.vault.getBlobFile(ver)) }
                                 if (thumb != null) {
                                     Image(
                                         bitmap = thumb.asImageBitmap(),
@@ -1079,6 +1158,16 @@ private fun GboardLibraryPanel(
                                         modifier = Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(6.dp)),
                                         contentScale = ContentScale.Crop,
                                     )
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                        Text("Video • ${UchCoreUtils.formatBytes(ver.bytes)}", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            } else if (isAudio && ver != null) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Text("Audio • ${UchCoreUtils.formatBytes(ver.bytes)}", style = MaterialTheme.typography.bodySmall)
                                 }
                             } else if (ver != null && (ver.mime.startsWith("text/") || ver.mime == "application/json")) {
                                 val snippetPreview = remember(ver.id) {
@@ -1106,5 +1195,18 @@ private fun GboardLibraryPanel(
                 }
             }
         }
+    }
+}
+
+private fun extractImeVideoThumb(file: File): Bitmap? {
+    if (!file.exists()) return null
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(file.absolutePath)
+        r.getFrameAtTime(0)
+    } catch (_: Exception) {
+        null
+    } finally {
+        runCatching { r.release() }
     }
 }

@@ -4,8 +4,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.media.MediaMetadataRetriever
 import android.util.Base64
 import com.uch.android.core.E2eeCrypto
+import com.uch.android.core.LinkPreview
 import com.uch.android.core.UchCoreUtils
 import org.json.JSONArray
 import org.json.JSONObject
@@ -36,6 +38,9 @@ data class LocalItem(
     val storageLocation: String, // local_only | synced
     val originalVersionId: String,
     val currentVersionId: String,
+    val htmlText: String?,
+    val linkPreview: LinkPreview?,
+    val mediaDurationMs: Long?,
     val createdAt: String,
     val updatedAt: String,
     val versions: List<LocalVersion>,
@@ -52,7 +57,7 @@ data class LocalSnippet(
 )
 
 class UchVaultDb(private val context: Context) :
-    SQLiteOpenHelper(context, "uch_vault.db", null, 1) {
+    SQLiteOpenHelper(context, "uch_vault.db", null, 2) {
 
     private val vaultDir: File = File(context.filesDir, "vault").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("uch_prefs", Context.MODE_PRIVATE)
@@ -75,6 +80,9 @@ class UchVaultDb(private val context: Context) :
                 storage_location TEXT NOT NULL,
                 original_version_id TEXT NOT NULL,
                 current_version_id TEXT NOT NULL,
+                html_text TEXT,
+                link_preview_json TEXT,
+                media_duration_ms INTEGER,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -108,9 +116,14 @@ class UchVaultDb(private val context: Context) :
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE local_objects ADD COLUMN html_text TEXT")
+            db.execSQL("ALTER TABLE local_objects ADD COLUMN link_preview_json TEXT")
+            db.execSQL("ALTER TABLE local_objects ADD COLUMN media_duration_ms INTEGER")
+        }
+    }
 
-    // Preferences (Capture Pause, Vault Lock, API Origin, Session)
     var isCapturePaused: Boolean
         get() = prefs.getBoolean("capture_paused", false)
         set(value) = prefs.edit().putBoolean("capture_paused", value).apply()
@@ -118,6 +131,10 @@ class UchVaultDb(private val context: Context) :
     var isVaultLocked: Boolean
         get() = prefs.getBoolean("vault_locked", false)
         set(value) = prefs.edit().putBoolean("vault_locked", value).apply()
+
+    var autoFetchLinkPreviews: Boolean
+        get() = prefs.getBoolean("auto_link_previews", true)
+        set(value) = prefs.edit().putBoolean("auto_link_previews", value).apply()
 
     var apiOrigin: String
         get() = prefs.getString("api_origin", "http://10.0.2.2:4000") ?: "http://10.0.2.2:4000"
@@ -145,74 +162,35 @@ class UchVaultDb(private val context: Context) :
 
     fun getFormattedRecoveryKey(): String = E2eeCrypto.formatRecoveryKey(getOrCreateE2eeMasterKey())
 
-    // Snippets CRUD (LIB-18)
-    fun listSnippets(): List<LocalSnippet> {
-        val out = mutableListOf<LocalSnippet>()
-        readableDatabase.rawQuery("SELECT * FROM local_snippets ORDER BY updated_at DESC", null).use { c ->
-            while (c.moveToNext()) {
-                out.add(
-                    LocalSnippet(
-                        id = c.getString(c.getColumnIndexOrThrow("id")),
-                        title = c.getString(c.getColumnIndexOrThrow("title")),
-                        bodyTemplate = c.getString(c.getColumnIndexOrThrow("body_template")),
-                        updatedAt = c.getString(c.getColumnIndexOrThrow("updated_at")),
-                    )
-                )
-            }
-        }
-        return out
-    }
+    // Loop & unchanged-clipboard deduplication across focus/listener callbacks (IN-12, IN-19)
+    private var lastWrittenHash: String?
+        get() = prefs.getString("last_written_hash", null)
+        set(v) = prefs.edit().putString("last_written_hash", v).apply()
 
-    fun saveSnippet(title: String, bodyTemplate: String): LocalSnippet {
-        val id = UchCoreUtils.opaqueId("asnp")
-        val now = Instant.now().toString()
-        writableDatabase.insertOrThrow(
-            "local_snippets",
-            null,
-            ContentValues().apply {
-                put("id", id)
-                put("title", title.trim())
-                put("body_template", bodyTemplate)
-                put("updated_at", now)
-            }
-        )
-        return LocalSnippet(id, title.trim(), bodyTemplate, now)
-    }
+    private var lastWrittenAtMs: Long
+        get() = prefs.getLong("last_written_ms", 0L)
+        set(v) = prefs.edit().putLong("last_written_ms", v).apply()
 
-    fun deleteSnippet(id: String) {
-        writableDatabase.delete("local_snippets", "id = ?", arrayOf(id))
-    }
+    var lastObservedClipSignature: String?
+        get() = prefs.getString("last_obs_clip_sig", null)
+        set(v) = prefs.edit().putString("last_obs_clip_sig", v).apply()
 
-    fun extractSnippetPlaceholders(template: String): List<String> =
-        Regex("\\{\\{\\s*([a-zA-Z0-9_.-]+)\\s*\\}\\}")
-            .findAll(template)
-            .map { it.groupValues[1] }
-            .distinct()
-            .toList()
-
-    fun resolveSnippet(template: String, values: Map<String, String>): String {
-        val missing = extractSnippetPlaceholders(template).filter { values[it].isNullOrBlank() }
-        if (missing.isNotEmpty()) {
-            throw IllegalArgumentException("Missing values: ${missing.joinToString()}")
-        }
-        return Regex("\\{\\{\\s*([a-zA-Z0-9_.-]+)\\s*\\}\\}").replace(template) { m ->
-            values[m.groupValues[1]] ?: ""
-        }
-    }
-
-    // Loop prevention marker (IN-19)
-    private var lastWrittenHash: String? = null
-    private var lastWrittenAtMs: Long = 0L
-
-    fun markInternalClipboardWrite(text: String) {
-        lastWrittenHash = UchCoreUtils.sha256Hex(text.toByteArray())
+    fun markInternalClipboardWrite(bytes: ByteArray) {
+        lastWrittenHash = UchCoreUtils.sha256Hex(bytes)
         lastWrittenAtMs = System.currentTimeMillis()
     }
 
-    fun isSelfGeneratedClipboardWrite(text: String): Boolean {
-        val h = UchCoreUtils.sha256Hex(text.toByteArray())
+    fun markInternalClipboardWrite(text: String) {
+        markInternalClipboardWrite(text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun isSelfGeneratedClipboardWrite(bytes: ByteArray): Boolean {
+        val h = UchCoreUtils.sha256Hex(bytes)
         return h == lastWrittenHash && (System.currentTimeMillis() - lastWrittenAtMs) < 10_000L
     }
+
+    fun isSelfGeneratedClipboardWrite(text: String): Boolean =
+        isSelfGeneratedClipboardWrite(text.toByteArray(Charsets.UTF_8))
 
     fun readBlobBytes(version: LocalVersion): ByteArray {
         val file = File(vaultDir, version.blobPath)
@@ -232,6 +210,7 @@ class UchVaultDb(private val context: Context) :
             while (c.moveToNext()) {
                 val id = c.getString(c.getColumnIndexOrThrow("id"))
                 val versions = loadVersions(db, id)
+                val durIdx = c.getColumnIndexOrThrow("media_duration_ms")
                 items.add(
                     LocalItem(
                         id = id,
@@ -244,6 +223,9 @@ class UchVaultDb(private val context: Context) :
                         storageLocation = c.getString(c.getColumnIndexOrThrow("storage_location")),
                         originalVersionId = c.getString(c.getColumnIndexOrThrow("original_version_id")),
                         currentVersionId = c.getString(c.getColumnIndexOrThrow("current_version_id")),
+                        htmlText = c.getString(c.getColumnIndexOrThrow("html_text")),
+                        linkPreview = LinkPreview.fromJson(c.getString(c.getColumnIndexOrThrow("link_preview_json"))),
+                        mediaDurationMs = if (c.isNull(durIdx)) null else c.getLong(durIdx),
                         createdAt = c.getString(c.getColumnIndexOrThrow("created_at")),
                         updatedAt = c.getString(c.getColumnIndexOrThrow("updated_at")),
                         versions = versions,
@@ -282,18 +264,46 @@ class UchVaultDb(private val context: Context) :
         return out
     }
 
+    private fun probeMediaDurationMs(file: File, mime: String): Long? {
+        if (!mime.startsWith("audio/") && !mime.startsWith("video/")) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     fun ingestBytes(
         title: String,
         bytes: ByteArray,
         filenameHint: String,
         sourceType: String,
+        declaredMimeHint: String? = null,
     ): LocalItem {
         val mimeInfo = UchCoreUtils.detectMimeFromBytes(bytes, filenameHint)
+        val effectiveMime = if (mimeInfo.detectedMime == "application/octet-stream" && !declaredMimeHint.isNullOrBlank()) {
+            declaredMimeHint
+        } else {
+            mimeInfo.detectedMime
+        }
+        val effectiveLogical = when {
+            effectiveMime == "image/gif" -> "image"
+            effectiveMime.startsWith("image/") -> "image"
+            effectiveMime.startsWith("audio/") -> "audio"
+            effectiveMime.startsWith("video/") -> "video"
+            else -> mimeInfo.logicalType
+        }
+
         val objId = UchCoreUtils.opaqueId("acnt")
         val verId = UchCoreUtils.opaqueId("aver")
         val hash = UchCoreUtils.sha256Hex(bytes)
         val blobName = "${verId}_${UchCoreUtils.sanitizeFilename(filenameHint)}"
-        File(vaultDir, blobName).writeBytes(bytes)
+        val blobFile = File(vaultDir, blobName).apply { writeBytes(bytes) }
+        val durationMs = probeMediaDurationMs(blobFile, effectiveMime)
         val now = Instant.now().toString()
         val state = if (mimeInfo.potentiallyUnsafe) "quarantined" else "ready"
 
@@ -305,13 +315,14 @@ class UchVaultDb(private val context: Context) :
                 ContentValues().apply {
                     put("id", objId)
                     put("title", UchCoreUtils.sanitizeFilename(title, filenameHint))
-                    put("logical_type", mimeInfo.logicalType)
+                    put("logical_type", effectiveLogical)
                     put("source_type", sourceType)
                     put("is_pinned", 0)
                     put("state", state)
                     put("storage_location", "local_only")
                     put("original_version_id", verId)
                     put("current_version_id", verId)
+                    if (durationMs != null) put("media_duration_ms", durationMs)
                     put("created_at", now)
                     put("updated_at", now)
                 }
@@ -323,7 +334,7 @@ class UchVaultDb(private val context: Context) :
                     put("id", verId)
                     put("object_id", objId)
                     put("parent_version_ids", "[]")
-                    put("mime", mimeInfo.detectedMime)
+                    put("mime", effectiveMime)
                     put("bytes", bytes.size.toLong())
                     put("hash_sha256", hash)
                     put("kind", "original")
@@ -340,7 +351,13 @@ class UchVaultDb(private val context: Context) :
         return listItems(includeTrashed = true).first { it.id == objId }
     }
 
-    fun ingestText(title: String?, text: String, sourceType: String, forceSensitive: Boolean = false): LocalItem {
+    fun ingestText(
+        title: String?,
+        text: String,
+        sourceType: String,
+        forceSensitive: Boolean = false,
+        htmlText: String? = null,
+    ): LocalItem {
         if (!forceSensitive) {
             val scan = UchCoreUtils.detectSensitiveContent(text)
             if (scan.hasSensitiveContent) {
@@ -351,7 +368,14 @@ class UchVaultDb(private val context: Context) :
         }
         val trimmed = text.trim()
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(trimmed)
-        val resolvedTitle = title?.takeIf { it.isNotBlank() } ?: if (isUrl) trimmed.removePrefix("https://").removePrefix("http://").take(40) else trimmed.take(40)
+        val defaultPreview = if (isUrl) {
+            val host = runCatching { java.net.URL(trimmed).host.removePrefix("www.") }.getOrDefault(trimmed)
+            LinkPreview(url = trimmed, domain = host, title = null, description = null, imageUrl = null)
+        } else null
+
+        val resolvedTitle = title?.takeIf { it.isNotBlank() }
+            ?: defaultPreview?.domain
+            ?: trimmed.replace('\n', ' ').take(48)
         val bytes = text.toByteArray(Charsets.UTF_8)
         val objId = UchCoreUtils.opaqueId("acnt")
         val verId = UchCoreUtils.opaqueId("aver")
@@ -368,13 +392,15 @@ class UchVaultDb(private val context: Context) :
                 ContentValues().apply {
                     put("id", objId)
                     put("title", resolvedTitle.ifBlank { "Text clip" })
-                    put("logical_type", if (isUrl) "url" else "text")
+                    put("logical_type", if (isUrl) "url" else if (!htmlText.isNullOrBlank()) "rich_text" else "text")
                     put("source_type", sourceType)
                     put("is_pinned", 0)
                     put("state", "ready")
                     put("storage_location", "local_only")
                     put("original_version_id", verId)
                     put("current_version_id", verId)
+                    if (!htmlText.isNullOrBlank()) put("html_text", htmlText)
+                    if (defaultPreview != null) put("link_preview_json", defaultPreview.toJsonString())
                     put("created_at", now)
                     put("updated_at", now)
                 }
@@ -399,6 +425,19 @@ class UchVaultDb(private val context: Context) :
             writableDatabase.endTransaction()
         }
         return listItems(includeTrashed = true).first { it.id == objId }
+    }
+
+    fun updateLinkPreview(objectId: String, preview: LinkPreview) {
+        writableDatabase.update(
+            "local_objects",
+            ContentValues().apply {
+                put("link_preview_json", preview.toJsonString())
+                if (!preview.title.isNullOrBlank()) put("title", preview.title.take(120))
+                put("updated_at", Instant.now().toString())
+            },
+            "id = ?",
+            arrayOf(objectId)
+        )
     }
 
     fun addDerivedVersion(
@@ -489,6 +528,61 @@ class UchVaultDb(private val context: Context) :
             "id = ?",
             arrayOf(localId)
         )
+    }
+
+    // Snippets CRUD (LIB-18)
+    fun listSnippets(): List<LocalSnippet> {
+        val out = mutableListOf<LocalSnippet>()
+        readableDatabase.rawQuery("SELECT * FROM local_snippets ORDER BY updated_at DESC", null).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    LocalSnippet(
+                        id = c.getString(c.getColumnIndexOrThrow("id")),
+                        title = c.getString(c.getColumnIndexOrThrow("title")),
+                        bodyTemplate = c.getString(c.getColumnIndexOrThrow("body_template")),
+                        updatedAt = c.getString(c.getColumnIndexOrThrow("updated_at")),
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun saveSnippet(title: String, bodyTemplate: String): LocalSnippet {
+        val id = UchCoreUtils.opaqueId("asnp")
+        val now = Instant.now().toString()
+        writableDatabase.insertOrThrow(
+            "local_snippets",
+            null,
+            ContentValues().apply {
+                put("id", id)
+                put("title", title.trim())
+                put("body_template", bodyTemplate)
+                put("updated_at", now)
+            }
+        )
+        return LocalSnippet(id, title.trim(), bodyTemplate, now)
+    }
+
+    fun deleteSnippet(id: String) {
+        writableDatabase.delete("local_snippets", "id = ?", arrayOf(id))
+    }
+
+    fun extractSnippetPlaceholders(template: String): List<String> =
+        Regex("\\{\\{\\s*([a-zA-Z0-9_.-]+)\\s*\\}\\}")
+            .findAll(template)
+            .map { it.groupValues[1] }
+            .distinct()
+            .toList()
+
+    fun resolveSnippet(template: String, values: Map<String, String>): String {
+        val missing = extractSnippetPlaceholders(template).filter { values[it].isNullOrBlank() }
+        if (missing.isNotEmpty()) {
+            throw IllegalArgumentException("Missing values: ${missing.joinToString()}")
+        }
+        return Regex("\\{\\{\\s*([a-zA-Z0-9_.-]+)\\s*\\}\\}").replace(template) { m ->
+            values[m.groupValues[1]] ?: ""
+        }
     }
 
     fun exportManifestJson(): String {
