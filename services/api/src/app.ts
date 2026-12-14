@@ -85,9 +85,9 @@ export async function buildApp(options: BuildAppOptions): Promise<{ app: Fastify
     const bytes = fs.readFileSync(apkCandidatePath);
     const host = req.headers.host ?? 'localhost:4000';
     return {
-      version_name: '0.2.0',
-      version_code: 2,
-      release_notes: 'Material 3 Android release with PDFBox merge/extract/metadata strip, offline OCR, audio/video trim, collections, snippets, workspaces, DocumentsProvider, E2EE sync & in-app updater.',
+      version_name: '0.2.1',
+      version_code: 3,
+      release_notes: 'Gboard-grade Material You keyboard ergonomics (centered home row, superscript digit hints, 1-tap quick-paste bar, 2-column clipboard grid, cursor glide spacebar, hold-to-delete).',
       sha256: sha256Hex(bytes),
       apk_url: `http://${host}/v1/app/android/apk`,
     };
