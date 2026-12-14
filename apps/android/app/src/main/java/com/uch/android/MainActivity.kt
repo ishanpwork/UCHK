@@ -96,6 +96,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        incomingItemsTick.intValue++
+    }
+
     override fun onDestroy() {
         clipListener?.let {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

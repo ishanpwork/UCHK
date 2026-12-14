@@ -38,10 +38,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.uch.android.core.AppReleaseInfo
 import com.uch.android.core.AppUpdater
+import com.uch.android.core.UpdateCheckResult
 import com.uch.android.data.UchApiClient
 import com.uch.android.data.UchVaultDb
 import com.uch.android.ime.UchInputMethodService
 import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun SettingsScreen(
@@ -93,7 +95,9 @@ fun SettingsScreen(
     // App Updater state (OPS-07)
     var checkingUpdate by remember { mutableStateOf(false) }
     var downloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgressPct by remember { mutableIntStateOf(0) }
     var availableUpdate by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
     var updateStatusText by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(accountEmail) {
@@ -159,17 +163,22 @@ fun SettingsScreen(
                         onClick = {
                             checkingUpdate = true
                             updateStatusText = null
+                            downloadedApkFile = null
                             scope.launch {
-                                runCatching { AppUpdater.checkForUpdate(context, vault.apiOrigin, currentVersionCode) }
-                                    .onSuccess { rel ->
-                                        availableUpdate = rel
-                                        updateStatusText = if (rel == null) {
-                                            "You are on the latest version (v$currentVersionName)."
-                                        } else {
-                                            "Update available: v${rel.versionName} via ${rel.source}"
-                                        }
+                                when (val res = AppUpdater.checkForUpdate(vault.apiOrigin, currentVersionCode)) {
+                                    is UpdateCheckResult.UpdateAvailable -> {
+                                        availableUpdate = res.release
+                                        updateStatusText = "Update available: v${res.release.versionName} via ${res.release.source}"
                                     }
-                                    .onFailure { updateStatusText = "Update check failed: ${it.message}" }
+                                    is UpdateCheckResult.UpToDate -> {
+                                        availableUpdate = null
+                                        updateStatusText = "You are on the latest version (v$currentVersionName)."
+                                    }
+                                    is UpdateCheckResult.Error -> {
+                                        availableUpdate = null
+                                        updateStatusText = "Update check failed: ${res.message}"
+                                    }
+                                }
                                 checkingUpdate = false
                             }
                         },
@@ -183,18 +192,47 @@ fun SettingsScreen(
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("v${rel.versionName} (${rel.source})", style = MaterialTheme.typography.titleSmall)
                                 Text(rel.releaseNotes, style = MaterialTheme.typography.bodySmall)
-                                Button(
-                                    enabled = !downloadingUpdate,
-                                    onClick = {
-                                        downloadingUpdate = true
-                                        scope.launch {
-                                            runCatching { AppUpdater.downloadAndVerifyApk(context, rel) }
-                                                .onSuccess { apkFile -> AppUpdater.launchApkInstaller(context, apkFile) }
-                                                .onFailure { onMessage(it.message ?: "Update download failed") }
-                                            downloadingUpdate = false
-                                        }
-                                    },
-                                ) { Text(if (downloadingUpdate) "Downloading & Verifying..." else "Download & Install Update") }
+                                if (downloadedApkFile != null) {
+                                    Button(
+                                        onClick = {
+                                            val launched = AppUpdater.launchApkInstaller(context, downloadedApkFile!!)
+                                            if (!launched) {
+                                                onMessage("Allow 'Install unknown apps' for UCH, then return and tap Install Downloaded Update.")
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("Install Downloaded Update (v${rel.versionName})") }
+                                } else {
+                                    Button(
+                                        enabled = !downloadingUpdate,
+                                        onClick = {
+                                            downloadingUpdate = true
+                                            downloadProgressPct = 0
+                                            scope.launch {
+                                                runCatching {
+                                                    AppUpdater.downloadAndVerifyApk(context, rel) { pct ->
+                                                        downloadProgressPct = pct
+                                                    }
+                                                }.onSuccess { apkFile ->
+                                                    downloadedApkFile = apkFile
+                                                    val launched = AppUpdater.launchApkInstaller(context, apkFile)
+                                                    if (!launched) {
+                                                        onMessage("Enable 'Allow from this source' in Android Settings, then return and tap Install.")
+                                                    }
+                                                }.onFailure {
+                                                    onMessage(it.message ?: "Update download failed")
+                                                }
+                                                downloadingUpdate = false
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            if (downloadingUpdate) "Downloading & Verifying (${downloadProgressPct}%)..."
+                                            else "Download & Install Update"
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

@@ -85,9 +85,9 @@ export async function buildApp(options: BuildAppOptions): Promise<{ app: Fastify
     const bytes = fs.readFileSync(apkCandidatePath);
     const host = req.headers.host ?? 'localhost:4000';
     return {
-      version_name: '0.3.0',
-      version_code: 4,
-      release_notes: 'Raycast/Maccy-style automatic multi-type clipboard history (text, HTML, links with previews, images, animated GIFs, audio & video players) in both Library and Keyboard.',
+      version_name: '0.3.1',
+      version_code: 5,
+      release_notes: 'Hardened in-app APK updater (follows GitHub CDN redirects, download progress, permission resume, error reporting) + onResume clipboard reload.',
       sha256: sha256Hex(bytes),
       apk_url: `http://${host}/v1/app/android/apk`,
     };
