@@ -193,6 +193,8 @@ fun GboardQuickMenuPanel(
     heightDp: Int,
     heightPreset: KeyboardHeightPreset,
     oneHandedSide: OneHandedSide,
+    languageMode: KeyboardLanguageMode,
+    seamlessKeys: Boolean,
     glideEnabled: Boolean,
     showNumberRow: Boolean,
     hapticsEnabled: Boolean,
@@ -200,11 +202,14 @@ fun GboardQuickMenuPanel(
     capturePaused: Boolean,
     onHeightChange: (KeyboardHeightPreset) -> Unit,
     onOneHandedChange: (OneHandedSide) -> Unit,
+    onLanguageChange: (KeyboardLanguageMode) -> Unit,
+    onSeamlessKeysChange: (Boolean) -> Unit,
     onGlideChange: (Boolean) -> Unit,
     onNumberRowChange: (Boolean) -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onKeyPopupsChange: (Boolean) -> Unit,
     onToggleAutoSave: () -> Unit,
+    onSwitchKeyboard: () -> Unit,
     onOpenApp: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -223,6 +228,17 @@ fun GboardQuickMenuPanel(
         ) {
             Text("Keyboard Settings & Layout", style = MaterialTheme.typography.titleSmall)
             TextButton(onClick = onDone) { Text("Back to Keys") }
+        }
+
+        Text("Typing Language", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KeyboardLanguageMode.entries.forEach { lang ->
+                FilterChip(
+                    selected = languageMode == lang,
+                    onClick = { onLanguageChange(lang) },
+                    label = { Text(lang.label) },
+                )
+            }
         }
 
         Text("Keyboard Height", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -247,14 +263,20 @@ fun GboardQuickMenuPanel(
             }
         }
 
+        QuickToggleRow("Seamless Keys (No Separation)", seamlessKeys, onSeamlessKeysChange)
         QuickToggleRow("Swipe-to-Type (Glide)", glideEnabled, onGlideChange)
         QuickToggleRow("Always Show Number Row", showNumberRow, onNumberRowChange)
         QuickToggleRow("Key Preview Popups", keyPopupsEnabled, onKeyPopupsChange)
         QuickToggleRow("Key Vibration (Haptics)", hapticsEnabled, onHapticsChange)
         QuickToggleRow("Auto-Save Copied Clips", !capturePaused) { onToggleAutoSave() }
 
-        OutlinedButton(onClick = onOpenApp, modifier = Modifier.fillMaxWidth()) {
-            Text("Open Universal Content Hub App")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onSwitchKeyboard, modifier = Modifier.weight(1f)) {
+                Text("Switch Keyboard")
+            }
+            OutlinedButton(onClick = onOpenApp, modifier = Modifier.weight(1f)) {
+                Text("Open UCH App")
+            }
         }
     }
 }

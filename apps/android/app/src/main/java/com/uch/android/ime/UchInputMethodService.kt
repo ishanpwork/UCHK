@@ -82,6 +82,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInParent
@@ -147,7 +150,8 @@ class UchInputMethodService :
     override val viewModelStore: ViewModelStore get() = store
     override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
 
-    private lateinit var glideEngine: GlideWordEngine
+    private var glideEngine by mutableStateOf(GlideWordEngine(emptyList()))
+    private var languageMode by mutableStateOf(KeyboardLanguageMode.BILINGUAL)
 
     private var refreshTick by mutableIntStateOf(0)
     private var isSecureField by mutableStateOf(false)
@@ -164,7 +168,10 @@ class UchInputMethodService :
         super.onCreate()
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        glideEngine = GlideWordEngine.loadFromAssets(this)
+        val prefs = getSharedPreferences("uch_ime_prefs", Context.MODE_PRIVATE)
+        val savedLang = prefs.getString("language_mode", KeyboardLanguageMode.BILINGUAL.name)
+        languageMode = runCatching { KeyboardLanguageMode.valueOf(savedLang!!) }.getOrDefault(KeyboardLanguageMode.BILINGUAL)
+        glideEngine = GlideWordEngine.loadFromAssets(this, languageMode)
 
         val app = application as UchApplication
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -269,6 +276,15 @@ class UchInputMethodService :
                     GboardKeyboardRoot(
                         app = app,
                         glideEngine = glideEngine,
+                        languageMode = languageMode,
+                        onLanguageModeChange = { nextLang ->
+                            languageMode = nextLang
+                            getSharedPreferences("uch_ime_prefs", Context.MODE_PRIVATE)
+                                .edit()
+                                .putString("language_mode", nextLang.name)
+                                .apply()
+                            glideEngine = GlideWordEngine.loadFromAssets(this@UchInputMethodService, nextLang)
+                        },
                         refreshTick = refreshTick,
                         isSecureField = isSecureField,
                         acceptedMimes = acceptedMimes,
@@ -543,6 +559,19 @@ private data class PressedKeyPopup(
     val showVariants: Boolean = false,
 )
 
+private class ActiveKeyTouch(
+    val pointerId: PointerId,
+    val downPos: Offset,
+    var currentPos: Offset,
+    val startKey: String,
+    var glidingHere: Boolean = false,
+    var longPressMode: Boolean = false,
+    var chosenVariantIdx: Int = 0,
+    val variants: List<String> = emptyList(),
+    val swipeOffsets: MutableList<Offset> = mutableListOf(),
+    var longPressJob: Job? = null,
+)
+
 private val KEY_VARIANTS: Map<String, List<String>> = mapOf(
     "q" to listOf("1"),
     "w" to listOf("2"),
@@ -567,6 +596,8 @@ private val PERIOD_VARIANTS = listOf(",", "?", "!", ":", ";", "/", "@", "#", "-"
 private fun GboardKeyboardRoot(
     app: UchApplication,
     glideEngine: GlideWordEngine,
+    languageMode: KeyboardLanguageMode,
+    onLanguageModeChange: (KeyboardLanguageMode) -> Unit,
     refreshTick: Int,
     isSecureField: Boolean,
     acceptedMimes: List<String>,
@@ -616,6 +647,7 @@ private fun GboardKeyboardRoot(
         mutableStateOf(runCatching { OneHandedSide.valueOf(saved!!) }.getOrDefault(OneHandedSide.OFF))
     }
     var glideEnabled by remember { mutableStateOf(imePrefs.getBoolean("glide", true)) }
+    var seamlessKeys by remember { mutableStateOf(imePrefs.getBoolean("seamless_keys", true)) }
     var showNumberRow by remember { mutableStateOf(imePrefs.getBoolean("number_row", false)) }
     var hapticsEnabled by remember { mutableStateOf(imePrefs.getBoolean("haptics", true)) }
     var keyPopupsEnabled by remember { mutableStateOf(imePrefs.getBoolean("popups", true)) }
@@ -651,11 +683,8 @@ private fun GboardKeyboardRoot(
             }
         }
     }
-    val latestQuickClip = remember(allItems) {
-        allItems.firstOrNull { it.logicalType == "text" || it.logicalType == "url" || it.logicalType == "rich_text" }
-    }
 
-    val typingSuggestions = remember(composingWord, previousWord, isSecureField) {
+    val typingSuggestions = remember(composingWord, previousWord, isSecureField, glideEngine) {
         if (isSecureField) emptyList()
         else if (composingWord.isNotEmpty()) glideEngine.suggestForTyping(composingWord, limit = 3)
         else glideEngine.suggestNextWord(previousWord, limit = 3)
@@ -767,10 +796,10 @@ private fun GboardKeyboardRoot(
                         modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
-                            if (mode == "library") Icons.Default.Keyboard else Icons.Default.Apps,
+                            if (mode == "library") Icons.Default.Keyboard else Icons.Default.ContentPaste,
                             contentDescription = if (mode == "library") "Keyboard" else "UCH Clipboard Library",
                             tint = if (mode == "library") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
 
@@ -789,7 +818,7 @@ private fun GboardKeyboardRoot(
                         )
                     }
 
-                    // Center Strip: Status / Live Word Candidates / Quick-Paste Chip
+                    // Center Strip: Clean 3-Slot Gboard Suggestion Bar (no duplicate clipboard pill)
                     Box(
                         modifier = Modifier.weight(1f),
                         contentAlignment = Alignment.Center,
@@ -809,8 +838,7 @@ private fun GboardKeyboardRoot(
                                 Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text("Password field protected", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                        } else if (mode == "qwerty" && (composingWord.isNotEmpty() || isGliding) && activeSuggestions.isNotEmpty()) {
-                            // Classic 3-slot Gboard Suggestion Bar
+                        } else if (activeSuggestions.isNotEmpty() && mode != "library") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -821,11 +849,14 @@ private fun GboardKeyboardRoot(
                                     2 -> listOf(activeSuggestions[1], activeSuggestions[0])
                                     else -> listOf(activeSuggestions[1], activeSuggestions[0], activeSuggestions[2])
                                 }
+                                val showCenterCard = (composingWord.isNotEmpty() || isGliding)
                                 val primaryIdx = if (ordered.size >= 2) 1 else 0
                                 ordered.forEachIndexed { idx, word ->
-                                    val isTop = idx == primaryIdx
+                                    val isTop = idx == primaryIdx && showCenterCard
                                     val capitalize = shiftState != ShiftState.OFF || composingWord.firstOrNull()?.isUpperCase() == true
-                                    val displayWord = if (capitalize) word.replaceFirstChar { it.uppercase() } else word
+                                    val displayWord = if (capitalize && composingWord.isNotEmpty()) {
+                                        word.replaceFirstChar { it.uppercase() }
+                                    } else word
                                     Surface(
                                         onClick = {
                                             haptic()
@@ -834,7 +865,7 @@ private fun GboardKeyboardRoot(
                                             if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
                                         },
                                         shape = RoundedCornerShape(8.dp),
-                                        color = if (isTop) MaterialTheme.colorScheme.surface else Color.Transparent,
+                                        color = if (isTop) MaterialTheme.colorScheme.surfaceContainerHighest else Color.Transparent,
                                         modifier = Modifier.weight(1f).padding(horizontal = 2.dp),
                                     ) {
                                         Box(
@@ -845,78 +876,24 @@ private fun GboardKeyboardRoot(
                                                 displayWord,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
-                                                fontWeight = if (isTop) FontWeight.Bold else FontWeight.Normal,
+                                                fontWeight = if (isTop) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (showCenterCard) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 style = MaterialTheme.typography.bodyMedium,
                                             )
                                         }
                                     }
                                 }
                             }
-                        } else if (!vaultLocked && latestQuickClip != null && mode != "library") {
-                            // Smart 1-Tap Clipboard Quick-Paste Pill + next-word hints
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Surface(
-                                    onClick = {
-                                        haptic()
-                                        if (onCommitRichItem(latestQuickClip)) {
-                                            statusNotice = "Pasted \"${latestQuickClip.title}\""
-                                        } else {
-                                            mode = "library"
-                                            unsupportedFallbackItem = latestQuickClip
-                                        }
-                                    },
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surface,
-                                    tonalElevation = 1.dp,
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                        Text(
-                                            latestQuickClip.linkPreview?.title ?: latestQuickClip.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            modifier = Modifier.widthIn(max = 140.dp),
-                                        )
-                                    }
-                                }
-                                activeSuggestions.take(2).forEach { w ->
-                                    Surface(
-                                        onClick = { haptic(); onCommitSuggestion(w) },
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    ) {
-                                        Text(w, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
-                                    }
-                                }
-                            }
                         } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                            ) {
-                                activeSuggestions.forEach { w ->
-                                    Surface(
-                                        onClick = { haptic(); onCommitSuggestion(w) },
-                                        shape = CircleShape,
-                                        color = Color.Transparent,
-                                    ) {
-                                        Text(w, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
+                            Text(
+                                if (mode == "library") "UCH Clipboard" else languageMode.spacebarText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
 
-                    // Voice Dictation Mic Button (Gboard parity)
+                    // Voice Dictation Mic Button (bottom Android bar already has Globe switcher)
                     IconButton(
                         onClick = {
                             haptic()
@@ -929,15 +906,6 @@ private fun GboardKeyboardRoot(
                             contentDescription = "Voice typing",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(21.dp),
-                        )
-                    }
-
-                    IconButton(onClick = { haptic(); onSwitchKeyboard() }, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            Icons.Default.Language,
-                            contentDescription = "Switch keyboard",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
@@ -1020,6 +988,8 @@ private fun GboardKeyboardRoot(
                         heightDp = panelHeight,
                         heightPreset = heightPreset,
                         oneHandedSide = oneHandedSide,
+                        languageMode = languageMode,
+                        seamlessKeys = seamlessKeys,
                         glideEnabled = glideEnabled,
                         showNumberRow = showNumberRow,
                         hapticsEnabled = hapticsEnabled,
@@ -1032,6 +1002,14 @@ private fun GboardKeyboardRoot(
                         onOneHandedChange = {
                             oneHandedSide = it
                             imePrefs.edit().putString("one_handed", it.name).apply()
+                        },
+                        onLanguageChange = {
+                            onLanguageModeChange(it)
+                            statusNotice = it.spacebarText
+                        },
+                        onSeamlessKeysChange = {
+                            seamlessKeys = it
+                            imePrefs.edit().putBoolean("seamless_keys", it).apply()
                         },
                         onGlideChange = {
                             glideEnabled = it
@@ -1054,6 +1032,7 @@ private fun GboardKeyboardRoot(
                             app.vault.isCapturePaused = capturePaused
                             statusNotice = if (capturePaused) "Auto-Save Off" else "Auto-Save On"
                         },
+                        onSwitchKeyboard = onSwitchKeyboard,
                         onOpenApp = onOpenApp,
                         onDone = { mode = "qwerty" },
                     )
@@ -1092,19 +1071,23 @@ private fun GboardKeyboardRoot(
                             }.getOrDefault(Offset.Zero)
                         }
 
+                        val keyGap = if (seamlessKeys) 0.dp else 4.dp
+                        val rowGap = if (seamlessKeys) 3.dp else 7.dp
+
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = if (seamlessKeys) 2.dp else 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(rowGap),
                         ) {
                             if (showNumberRow && mode == "qwerty") {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(keyGap)) {
                                     topDigits.forEach { d ->
                                         GboardInstantKey(
                                             label = d,
                                             isPressed = activePressedChar == d,
                                             neutral = false,
+                                            seamless = seamlessKeys,
                                             modifier = Modifier.weight(1f).height(42.dp),
                                             onPressChanged = { down, rect ->
                                                 activePressedChar = if (down) d else null
@@ -1121,7 +1104,7 @@ private fun GboardKeyboardRoot(
                                 }
                             }
 
-                            // Unified Zero-Lag Gesture Box for Rows 1..3 (Letters / Symbols + Swipe-to-Type Trail!)
+                            // Unified Zero-Lag Multi-Touch Gesture Box (Two-Thumb Rolling + Swipe-to-Type Trail!)
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1132,175 +1115,205 @@ private fun GboardKeyboardRoot(
                                     .pointerInput(mode, shiftState, glideEnabled) {
                                         val touchSlop = viewConfiguration.touchSlop
                                         awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            if (down.isConsumed) return@awaitEachGesture
-                                            val downPos = down.position
-                                            val downTime = System.currentTimeMillis()
-                                            val startKey = findClosestKey(downPos, keyBoundsMap)
-
-                                            if (startKey == null || startKey == "SHIFT" || startKey == "BACKSPACE") {
-                                                // Let Shift & Backspace handle their own gestures cleanly
-                                                return@awaitEachGesture
-                                            }
-                                            down.consume()
-
+                                            val touches = LinkedHashMap<PointerId, ActiveKeyTouch>()
                                             val isLetterGrid = mode == "qwerty"
-                                            val startRect = keyBoundsMap[startKey]
-                                            val baseLabel = keyDisplayLabel(startKey, mode, shiftState)
-                                            val variants = if (mode == "qwerty") {
-                                                val rawVars = KEY_VARIANTS[startKey].orEmpty()
-                                                if (shiftState != ShiftState.OFF) rawVars.map { it.uppercase() } else rawVars
-                                            } else emptyList()
+                                            var lastDecodeMs = 0L
 
-                                            val gridOff = gridOffsetInRoot()
-                                            activePressedChar = startKey
-                                            haptic()
-                                            if (keyPopupsEnabled && startRect != null) {
-                                                pressedPopup = PressedKeyPopup(baseLabel, startRect.center.x + gridOff.x, startRect.top + gridOff.y, variants)
-                                            }
-
-                                            var glidingHere = false
-                                            var longPressMode = false
-                                            var chosenVariantIdx = 0
-                                            var longPressJob: Job? = null
-                                            val swipeOffsets = mutableListOf(downPos)
-                                            glideTrail.clear()
-                                            if (isLetterGrid && glideEnabled) glideTrail.add(downPos)
-
-                                            if (variants.isNotEmpty()) {
-                                                longPressJob = scope.launch {
-                                                    delay(370L)
-                                                    if (!glidingHere) {
-                                                        longPressMode = true
-                                                        chosenVariantIdx = 0
-                                                        haptic()
-                                                        if (startRect != null) {
-                                                            pressedPopup = PressedKeyPopup(
-                                                                label = baseLabel,
-                                                                centerX = startRect.center.x + gridOff.x,
-                                                                topY = startRect.top + gridOff.y,
-                                                                variants = variants,
-                                                                selectedVariantIdx = chosenVariantIdx,
-                                                                showVariants = true,
-                                                            )
-                                                        }
+                                            fun commitStationaryKey(keyCode: String, fallbackPos: Offset) {
+                                                val k = if (isLetterGrid) keyCode else (findClosestKey(fallbackPos, keyBoundsMap) ?: keyCode)
+                                                if (k != "SHIFT" && k != "BACKSPACE") {
+                                                    glideSuggestions = emptyList()
+                                                    onTypeCharacter(keyDisplayLabel(k, mode, shiftState))
+                                                    if (isLetterGrid && shiftState == ShiftState.ONCE) {
+                                                        shiftState = ShiftState.OFF
                                                     }
                                                 }
                                             }
 
-                                            var lastDecodeMs = 0L
-                                            var finalPos = downPos
+                                            // Process multi-touch stream seamlessly until all fingers lift
                                             while (true) {
                                                 val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                if (!change.pressed) {
-                                                    change.consume()
-                                                    break
-                                                }
-                                                finalPos = change.position
-                                                val distFromStart = hypot(finalPos.x - downPos.x, finalPos.y - downPos.y)
+                                                var anyChange = false
 
-                                                if (longPressMode) {
-                                                    // Horizontal slide along alternate variant ribbon
-                                                    val dx = finalPos.x - downPos.x
-                                                    val step = 52f
-                                                    chosenVariantIdx = ((variants.size / 2) + (dx / step).roundToInt()).coerceIn(0, variants.lastIndex)
-                                                    pressedPopup = pressedPopup?.copy(selectedVariantIdx = chosenVariantIdx)
-                                                    change.consume()
-                                                    continue
-                                                }
+                                                for (change in event.changes) {
+                                                    if (change.changedToDownIgnoreConsumed()) {
+                                                        val startKey = findClosestKey(change.position, keyBoundsMap)
+                                                        if (startKey == null || startKey == "SHIFT" || startKey == "BACKSPACE") {
+                                                            continue
+                                                        }
+                                                        change.consume()
+                                                        anyChange = true
 
-                                                if (distFromStart > touchSlop * 1.35f) {
-                                                    if (isLetterGrid && glideEnabled && !glidingHere) {
-                                                        glidingHere = true
-                                                        isGliding = true
-                                                        longPressJob?.cancel()
-                                                        pressedPopup = null
-                                                        activePressedChar = null
-                                                    } else if (!isLetterGrid) {
-                                                        val hovered = findClosestKey(finalPos, keyBoundsMap)
-                                                        if (hovered != null && hovered != "SHIFT" && hovered != "BACKSPACE") {
-                                                            activePressedChar = hovered
-                                                            val r = keyBoundsMap[hovered]
-                                                            if (keyPopupsEnabled && r != null) {
-                                                                pressedPopup = PressedKeyPopup(hovered, r.center.x + gridOff.x, r.top + gridOff.y)
+                                                        // Rolling two-thumb typing: commit any earlier held stationary key immediately!
+                                                        if (touches.isNotEmpty()) {
+                                                            val toFinish = touches.values.toList()
+                                                            touches.clear()
+                                                            glideTrail.clear()
+                                                            isGliding = false
+                                                            decodeJob?.cancel()
+                                                            for (old in toFinish) {
+                                                                old.longPressJob?.cancel()
+                                                                if (!old.glidingHere && !old.longPressMode) {
+                                                                    commitStationaryKey(old.startKey, old.currentPos)
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                }
 
-                                                if (glidingHere) {
-                                                    change.consume()
-                                                    val prevPt = swipeOffsets.lastOrNull()
-                                                    if (prevPt == null || hypot(finalPos.x - prevPt.x, finalPos.y - prevPt.y) >= 8f) {
-                                                        swipeOffsets.add(finalPos)
-                                                        glideTrail.add(finalPos)
-                                                        val now = System.currentTimeMillis()
-                                                        if (now - lastDecodeMs > 55L && letterGridSize.width > 0 && letterGridSize.height > 0 && !isSecureField) {
-                                                            lastDecodeMs = now
-                                                            val snapshot = swipeOffsets.map {
+                                                        val startRect = keyBoundsMap[startKey]
+                                                        val baseLabel = keyDisplayLabel(startKey, mode, shiftState)
+                                                        val variants = if (isLetterGrid) {
+                                                            val rawVars = KEY_VARIANTS[startKey].orEmpty()
+                                                            if (shiftState != ShiftState.OFF) rawVars.map { it.uppercase() } else rawVars
+                                                        } else emptyList()
+
+                                                        val gridOff = gridOffsetInRoot()
+                                                        activePressedChar = startKey
+                                                        haptic()
+                                                        if (keyPopupsEnabled && startRect != null) {
+                                                            pressedPopup = PressedKeyPopup(baseLabel, startRect.center.x + gridOff.x, startRect.top + gridOff.y, variants)
+                                                        }
+
+                                                        val touch = ActiveKeyTouch(
+                                                            pointerId = change.id,
+                                                            downPos = change.position,
+                                                            currentPos = change.position,
+                                                            startKey = startKey,
+                                                            variants = variants,
+                                                        )
+                                                        touch.swipeOffsets.add(change.position)
+
+                                                        if (variants.isNotEmpty()) {
+                                                            touch.longPressJob = scope.launch {
+                                                                delay(370L)
+                                                                if (!touch.glidingHere && touches.containsKey(touch.pointerId)) {
+                                                                    touch.longPressMode = true
+                                                                    touch.chosenVariantIdx = 0
+                                                                    haptic()
+                                                                    if (startRect != null) {
+                                                                        pressedPopup = PressedKeyPopup(
+                                                                            label = baseLabel,
+                                                                            centerX = startRect.center.x + gridOff.x,
+                                                                            topY = startRect.top + gridOff.y,
+                                                                            variants = variants,
+                                                                            selectedVariantIdx = 0,
+                                                                            showVariants = true,
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        touches[change.id] = touch
+                                                    } else if (change.changedToUpIgnoreConsumed()) {
+                                                        val touch = touches.remove(change.id) ?: continue
+                                                        change.consume()
+                                                        anyChange = true
+                                                        touch.longPressJob?.cancel()
+                                                        decodeJob?.cancel()
+                                                        pressedPopup = null
+                                                        activePressedChar = null
+                                                        glideTrail.clear()
+                                                        isGliding = false
+
+                                                        if (touch.longPressMode && touch.variants.isNotEmpty()) {
+                                                            val chosen = touch.variants.getOrElse(touch.chosenVariantIdx) { touch.variants.first() }
+                                                            onTypeCharacter(chosen)
+                                                            if (isLetterGrid && shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
+                                                        } else if (touch.glidingHere && letterGridSize.width > 0 && letterGridSize.height > 0 && !isSecureField) {
+                                                            val norm = touch.swipeOffsets.map {
                                                                 KeyPoint(
                                                                     (it.x / letterGridSize.width).coerceIn(0f, 1f),
                                                                     (it.y / letterGridSize.height).coerceIn(0f, 1f),
                                                                 )
                                                             }
-                                                            decodeJob?.cancel()
-                                                            decodeJob = scope.launch {
-                                                                val res = withContext(Dispatchers.Default) {
-                                                                    glideEngine.decodeGlide(snapshot, limit = 3)
+                                                            val cands = glideEngine.decodeGlide(norm, limit = 3)
+                                                            if (cands.isNotEmpty()) {
+                                                                glideSuggestions = cands
+                                                                onCommitGlideWord(cands.first(), shiftState != ShiftState.OFF)
+                                                                if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
+                                                            } else {
+                                                                // Tiny wobble fallback: never swallow a letter tap
+                                                                commitStationaryKey(touch.startKey, touch.currentPos)
+                                                            }
+                                                        } else {
+                                                            commitStationaryKey(touch.startKey, touch.currentPos)
+                                                        }
+                                                    } else if (change.pressed) {
+                                                        val touch = touches[change.id] ?: continue
+                                                        anyChange = true
+                                                        touch.currentPos = change.position
+                                                        val distFromStart = hypot(change.position.x - touch.downPos.x, change.position.y - touch.downPos.y)
+                                                        val gridOff = gridOffsetInRoot()
+
+                                                        if (touch.longPressMode && touch.variants.isNotEmpty()) {
+                                                            val dx = change.position.x - touch.downPos.x
+                                                            touch.chosenVariantIdx = ((touch.variants.size / 2) + (dx / 52f).roundToInt()).coerceIn(0, touch.variants.lastIndex)
+                                                            pressedPopup = pressedPopup?.copy(selectedVariantIdx = touch.chosenVariantIdx)
+                                                            change.consume()
+                                                            continue
+                                                        }
+
+                                                        if (distFromStart > touchSlop * 1.65f && touches.size == 1) {
+                                                            if (isLetterGrid && glideEnabled && !touch.glidingHere) {
+                                                                touch.glidingHere = true
+                                                                isGliding = true
+                                                                touch.longPressJob?.cancel()
+                                                                pressedPopup = null
+                                                                activePressedChar = null
+                                                                glideTrail.clear()
+                                                                glideTrail.addAll(touch.swipeOffsets)
+                                                            } else if (!isLetterGrid) {
+                                                                val hovered = findClosestKey(change.position, keyBoundsMap)
+                                                                if (hovered != null && hovered != "SHIFT" && hovered != "BACKSPACE") {
+                                                                    activePressedChar = hovered
+                                                                    val r = keyBoundsMap[hovered]
+                                                                    if (keyPopupsEnabled && r != null) {
+                                                                        pressedPopup = PressedKeyPopup(hovered, r.center.x + gridOff.x, r.top + gridOff.y)
+                                                                    }
                                                                 }
-                                                                glideSuggestions = res
+                                                            }
+                                                        }
+
+                                                        if (touch.glidingHere) {
+                                                            change.consume()
+                                                            val prevPt = touch.swipeOffsets.lastOrNull()
+                                                            if (prevPt == null || hypot(change.position.x - prevPt.x, change.position.y - prevPt.y) >= 8f) {
+                                                                touch.swipeOffsets.add(change.position)
+                                                                glideTrail.add(change.position)
+                                                                val now = System.currentTimeMillis()
+                                                                if (now - lastDecodeMs > 50L && letterGridSize.width > 0 && letterGridSize.height > 0 && !isSecureField) {
+                                                                    lastDecodeMs = now
+                                                                    val snapshot = touch.swipeOffsets.map {
+                                                                        KeyPoint(
+                                                                            (it.x / letterGridSize.width).coerceIn(0f, 1f),
+                                                                            (it.y / letterGridSize.height).coerceIn(0f, 1f),
+                                                                        )
+                                                                    }
+                                                                    decodeJob?.cancel()
+                                                                    decodeJob = scope.launch {
+                                                                        val res = withContext(Dispatchers.Default) {
+                                                                            glideEngine.decodeGlide(snapshot, limit = 3)
+                                                                        }
+                                                                        glideSuggestions = res
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
-                                            }
 
-                                            longPressJob?.cancel()
-                                            decodeJob?.cancel()
-                                            pressedPopup = null
-                                            activePressedChar = null
-                                            glideTrail.clear()
-                                            isGliding = false
-
-                                            if (longPressMode && variants.isNotEmpty()) {
-                                                val chosen = variants.getOrElse(chosenVariantIdx) { variants.first() }
-                                                onTypeCharacter(chosen)
-                                                if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
-                                            } else if (glidingHere && letterGridSize.width > 0 && letterGridSize.height > 0 && !isSecureField) {
-                                                val norm = swipeOffsets.map {
-                                                    KeyPoint(
-                                                        (it.x / letterGridSize.width).coerceIn(0f, 1f),
-                                                        (it.y / letterGridSize.height).coerceIn(0f, 1f),
-                                                    )
-                                                }
-                                                val cands = glideEngine.decodeGlide(norm, limit = 3)
-                                                glideSuggestions = cands
-                                                cands.firstOrNull()?.let { topWord ->
-                                                    onCommitGlideWord(topWord, shiftState != ShiftState.OFF)
-                                                    if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
-                                                }
-                                            } else {
-                                                val releaseKey = findClosestKey(finalPos, keyBoundsMap) ?: startKey
-                                                if (releaseKey != "SHIFT" && releaseKey != "BACKSPACE") {
-                                                    glideSuggestions = emptyList()
-                                                    val commitLabel = keyDisplayLabel(releaseKey, mode, shiftState)
-                                                    onTypeCharacter(commitLabel)
-                                                    if (mode == "qwerty" && shiftState == ShiftState.ONCE) {
-                                                        shiftState = ShiftState.OFF
-                                                    }
+                                                if (touches.isEmpty() && (!anyChange || event.changes.none { it.pressed })) {
+                                                    break
                                                 }
                                             }
-                                            val _unused = downTime
                                         }
                                     },
                             ) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(rowGap),
                                 ) {
                                     // Row 1
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(keyGap)) {
                                         row1.forEachIndexed { idx, key ->
                                             val display = keyDisplayLabel(key, mode, shiftState)
                                             val hint = if (mode == "qwerty" && !showNumberRow) topDigits[idx] else null
@@ -1308,6 +1321,7 @@ private fun GboardKeyboardRoot(
                                                 label = display,
                                                 hint = hint,
                                                 isPressed = activePressedChar == key,
+                                                seamless = seamlessKeys,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(keyHeight)
@@ -1321,7 +1335,7 @@ private fun GboardKeyboardRoot(
                                     }
 
                                     // Row 2
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(keyGap)) {
                                         if (mode == "qwerty") Spacer(Modifier.weight(0.5f))
                                         row2.forEach { key ->
                                             val display = keyDisplayLabel(key, mode, shiftState)
@@ -1330,6 +1344,7 @@ private fun GboardKeyboardRoot(
                                                 label = display,
                                                 hint = hint,
                                                 isPressed = activePressedChar == key,
+                                                seamless = seamlessKeys,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(keyHeight)
@@ -1344,7 +1359,7 @@ private fun GboardKeyboardRoot(
                                     }
 
                                     // Row 3 (Shift / Alt + Letters + Hold & Swipe-Left Backspace)
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (seamlessKeys) 2.dp else keyGap)) {
                                         if (mode == "qwerty") {
                                             GboardActionKey(
                                                 modifier = Modifier
@@ -1354,6 +1369,7 @@ private fun GboardKeyboardRoot(
                                                         letterGridCoords?.let { grid -> keyBoundsMap["SHIFT"] = grid.localBoundingBoxOf(c, false) }
                                                     },
                                                 highlighted = shiftState != ShiftState.OFF,
+                                                seamless = seamlessKeys,
                                                 onClick = {
                                                     haptic()
                                                     val now = System.currentTimeMillis()
@@ -1380,6 +1396,7 @@ private fun GboardKeyboardRoot(
                                                     .onGloballyPositioned { c ->
                                                         letterGridCoords?.let { grid -> keyBoundsMap["SHIFT"] = grid.localBoundingBoxOf(c, false) }
                                                     },
+                                                seamless = seamlessKeys,
                                                 onClick = {
                                                     haptic()
                                                     mode = if (mode == "symbols") "symbols2" else "symbols"
@@ -1394,6 +1411,7 @@ private fun GboardKeyboardRoot(
                                             GboardVisualKey(
                                                 label = display,
                                                 isPressed = activePressedChar == key,
+                                                seamless = seamlessKeys,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(keyHeight)
@@ -1405,12 +1423,12 @@ private fun GboardKeyboardRoot(
                                             )
                                         }
 
-                                        // Backspace: Tap / Hold acceleration / Swipe-Left Word Delete (Gboard signature)
+                                        // Backspace: Tap / Hold acceleration / Swipe-Left Word Delete
                                         var bsSwipeAccum by remember { mutableFloatStateOf(0f) }
                                         var bsSwiped by remember { mutableStateOf(false) }
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                            shape = RoundedCornerShape(if (seamlessKeys) 6.dp else 8.dp),
+                                            color = if (seamlessKeys) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerHighest,
                                             modifier = Modifier
                                                 .weight(1.5f)
                                                 .height(keyHeight)
@@ -1481,9 +1499,10 @@ private fun GboardKeyboardRoot(
                             }
 
                             // Row 4: Full Pixel Gboard Bottom Row (?123 | Emoji | , | Spacebar | . | Action Pill)
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (seamlessKeys) 2.dp else keyGap)) {
                                 GboardActionKey(
                                     modifier = Modifier.weight(1.35f).height(keyHeight),
+                                    seamless = seamlessKeys,
                                     onClick = {
                                         haptic()
                                         mode = if (mode == "qwerty") "symbols" else "qwerty"
@@ -1495,6 +1514,7 @@ private fun GboardKeyboardRoot(
                                 // Dedicated Emoji Button (matching Gboard)
                                 GboardActionKey(
                                     modifier = Modifier.weight(1f).height(keyHeight),
+                                    seamless = seamlessKeys,
                                     onClick = {
                                         haptic()
                                         mode = "emoji"
@@ -1507,6 +1527,7 @@ private fun GboardKeyboardRoot(
                                     label = ",",
                                     isPressed = activePressedChar == ",",
                                     neutral = true,
+                                    seamless = seamlessKeys,
                                     modifier = Modifier.weight(0.9f).height(keyHeight),
                                     onPressChanged = { down, _ ->
                                         activePressedChar = if (down) "," else null
@@ -1514,19 +1535,23 @@ private fun GboardKeyboardRoot(
                                     },
                                 )
 
-                                // Wide Gboard Spacebar (Double-space period + Smooth Cursor Glide)
+                                // Wide Gboard Spacebar (Double-space period + Smooth Cursor Glide + Long-press Switch Keyboard)
                                 var dragAccum by remember { mutableFloatStateOf(0f) }
                                 Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surface,
-                                    tonalElevation = 1.dp,
-                                    shadowElevation = 1.dp,
+                                    shape = RoundedCornerShape(if (seamlessKeys) 6.dp else 10.dp),
+                                    color = if (seamlessKeys) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surface,
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
                                     modifier = Modifier
                                         .weight(3.8f)
                                         .height(keyHeight)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(if (seamlessKeys) 6.dp else 10.dp))
                                         .pointerInput(Unit) {
                                             detectTapGestures(
+                                                onLongPress = {
+                                                    haptic()
+                                                    onSwitchKeyboard()
+                                                },
                                                 onTap = {
                                                     haptic()
                                                     glideSuggestions = emptyList()
@@ -1557,7 +1582,7 @@ private fun GboardKeyboardRoot(
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
-                                            if (glideEnabled) "English • UCH" else "English",
+                                            languageMode.spacebarText,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                         )
@@ -1572,8 +1597,8 @@ private fun GboardKeyboardRoot(
                                         .onGloballyPositioned { c ->
                                             rootCoords?.let { root -> periodRect = root.localBoundingBoxOf(c, false) }
                                         }
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        .clip(RoundedCornerShape(if (seamlessKeys) 6.dp else 8.dp))
+                                        .background(if (seamlessKeys) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerHighest)
                                         .pointerInput(Unit) {
                                             awaitEachGesture {
                                                 val down = awaitFirstDown(requireUnconsumed = false)
@@ -1728,28 +1753,36 @@ private fun GboardVisualKey(
     modifier: Modifier = Modifier,
     hint: String? = null,
     isPressed: Boolean = false,
+    seamless: Boolean = true,
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = if (isPressed) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        tonalElevation = if (isPressed) 3.dp else 1.dp,
-        shadowElevation = 1.dp,
+        color = when {
+            isPressed -> MaterialTheme.colorScheme.primaryContainer
+            seamless -> Color.Transparent
+            else -> MaterialTheme.colorScheme.surface
+        },
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = modifier,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (hint != null) {
                 Text(
                     hint,
-                    fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                    modifier = Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 4.dp),
+                    fontSize = 9.sp,
+                    lineHeight = 9.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.50f),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 3.dp),
                 )
             }
             Text(
                 label,
-                fontSize = 22.sp,
+                fontSize = 21.sp,
                 fontWeight = FontWeight.Normal,
-                modifier = Modifier.align(Alignment.Center),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(top = if (hint != null) 4.dp else 0.dp),
             )
         }
     }
@@ -1760,6 +1793,7 @@ private fun GboardInstantKey(
     label: String,
     isPressed: Boolean,
     neutral: Boolean,
+    seamless: Boolean = true,
     modifier: Modifier = Modifier,
     onPressChanged: (Boolean, Rect?) -> Unit,
 ) {
@@ -1768,14 +1802,15 @@ private fun GboardInstantKey(
         shape = RoundedCornerShape(8.dp),
         color = when {
             isPressed -> MaterialTheme.colorScheme.primaryContainer
-            neutral -> MaterialTheme.colorScheme.surfaceContainerHighest
+            seamless && !neutral -> Color.Transparent
+            neutral -> if (seamless) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerHighest
             else -> MaterialTheme.colorScheme.surface
         },
-        tonalElevation = if (neutral && !isPressed) 0.dp else 1.dp,
-        shadowElevation = if (neutral) 0.dp else 1.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = modifier
             .onGloballyPositioned { rect = it.boundsInParent() }
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(if (seamless) 4.dp else 8.dp))
             .pointerInput(label) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -1794,7 +1829,7 @@ private fun GboardInstantKey(
             },
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-            Text(label, fontSize = 21.sp)
+            Text(label, fontSize = 20.sp)
         }
     }
 }
@@ -1803,13 +1838,18 @@ private fun GboardInstantKey(
 private fun GboardActionKey(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
+    seamless: Boolean = true,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = RoundedCornerShape(if (seamless) 6.dp else 8.dp),
+        color = when {
+            highlighted -> MaterialTheme.colorScheme.primaryContainer
+            seamless -> MaterialTheme.colorScheme.surfaceContainerHigh
+            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+        },
         contentColor = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
         modifier = modifier,
     ) {

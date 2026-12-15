@@ -85,9 +85,9 @@ export async function buildApp(options: BuildAppOptions): Promise<{ app: Fastify
     const bytes = fs.readFileSync(apkCandidatePath);
     const host = req.headers.host ?? 'localhost:4000';
     return {
-      version_name: '0.4.0',
-      version_code: 7,
-      release_notes: 'Gboard-grade UCH Keyboard: bigger Pixel sizing (Compact/Normal/Tall), Swipe-to-Type (Glide) with glowing trail, live 3-slot suggestions & auto-correct, key popups & accent ribbons, categorized Emoji picker, Voice Dictation, One-Handed mode, plus upgraded Search/Templates/Clipboard Hub.',
+      version_name: '0.4.1',
+      version_code: 8,
+      release_notes: 'Pixel Gboard feel overhaul: true borderless seamless keys with zero key separation, multi-touch rolling two-thumb typing, clean 3-word suggestion bar (removed redundant clipboard pill & top globe icon), clean clipboard icon, fixed digit hint spacing, and offline Hinglish (EN + Hinglish) support.',
       sha256: sha256Hex(bytes),
       apk_url: `http://${host}/v1/app/android/apk`,
     };

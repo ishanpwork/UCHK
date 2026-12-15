@@ -39,6 +39,11 @@ class UchCoreUtilsTest {
                 "good" to 9800,
                 "hero" to 7000,
                 "god" to 4000,
+                "hai" to 9750,
+                "kya" to 9708,
+                "bhai" to 9450,
+                "nahi" to 9680,
+                "hair" to 5000,
             )
         )
         val glideHello = engine.decodeGlide(simulateGlide("hello"), limit = 3)
@@ -50,6 +55,11 @@ class UchCoreUtilsTest {
         val glideKeyboard = engine.decodeGlide(simulateGlide("keyboard"), limit = 3)
         assertEquals("keyboard", glideKeyboard.firstOrNull())
 
+        val glideBhai = engine.decodeGlide(simulateGlide("bhai"), limit = 3)
+        assertEquals("bhai", glideBhai.firstOrNull())
+
+        assertEquals(null, engine.maybeAutoCorrectOnSpace("hai")) // Hinglish word preserved
+        assertEquals("hai", engine.suggestNextWord("kya").firstOrNull())
         assertEquals("the", engine.maybeAutoCorrectOnSpace("teh"))
         assertEquals("don't", engine.maybeAutoCorrectOnSpace("dont"))
         assertTrue(engine.suggestForTyping("hel").contains("hello"))

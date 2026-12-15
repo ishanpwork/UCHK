@@ -8,6 +8,12 @@ import kotlin.math.min
 
 data class KeyPoint(val x: Float, val y: Float)
 
+enum class KeyboardLanguageMode(val label: String, val spacebarText: String) {
+    BILINGUAL("EN + Hinglish", "English • Hinglish"),
+    ENGLISH("English", "English"),
+    HINGLISH("Hinglish", "Hinglish"),
+}
+
 /**
  * Offline Gboard-style Spatial Glide (Swipe-to-Type) Decoder, Prefix Autocomplete,
  * Typo Auto-Correct, Contraction Expansion, and Next-Word Predictor.
@@ -155,9 +161,9 @@ class GlideWordEngine(rawEntries: List<Pair<String, Int>>) {
 
     fun suggestNextWord(previousWord: String?, limit: Int = 3): List<String> {
         val prev = previousWord?.trim()?.lowercase()?.filter { it in 'a'..'z' }.orEmpty()
-        if (prev.isEmpty()) return listOf("I", "Hi", "Thanks")
+        if (prev.isEmpty()) return listOf("Hi", "Haan", "Thanks")
         NEXT_WORD_BIGRAMS[prev]?.let { return it.take(limit) }
-        return listOf("the", "to", "and")
+        return listOf("the", "hai", "and")
     }
 
     fun maybeAutoCorrectOnSpace(typedWord: String): String? {
@@ -174,11 +180,16 @@ class GlideWordEngine(rawEntries: List<Pair<String, Int>>) {
         if (clean.length == 1) {
             return when (clean) {
                 "i" -> listOf("I", "in", "is")
-                "a" -> listOf("a", "and", "are")
-                "t" -> listOf("the", "to", "that")
-                "h" -> listOf("have", "hi", "hello")
-                "y" -> listOf("you", "your", "yes")
+                "a" -> listOf("a", "and", "acha")
+                "t" -> listOf("the", "to", "theek")
+                "h" -> listOf("hai", "hello", "haan")
+                "k" -> listOf("kya", "kar", "kal")
+                "n" -> listOf("nahi", "not", "now")
+                "b" -> listOf("bhai", "bhi", "be")
+                "y" -> listOf("you", "yaar", "yes")
                 "w" -> listOf("we", "with", "what")
+                "s" -> listOf("sab", "so", "sorry")
+                "m" -> listOf("main", "me", "my")
                 else -> entriesByPrefix2.keys
                     .filter { it.startsWith(clean) }
                     .flatMap { entriesByPrefix2[it].orEmpty().take(3) }
@@ -287,23 +298,57 @@ class GlideWordEngine(rawEntries: List<Pair<String, Int>>) {
             "on" to listOf("the", "my", "time"),
             "in" to listOf("the", "a", "my"),
             "for" to listOf("the", "you", "sure"),
+            // Hinglish next-word predictions
+            "kya" to listOf("hai", "kar", "hua"),
+            "kaise" to listOf("ho", "hain", "hua"),
+            "kahan" to listOf("ho", "hai", "gaye"),
+            "theek" to listOf("hai", "hoon", "tha"),
+            "thik" to listOf("hai", "hu", "tha"),
+            "haan" to listOf("bhai", "theek", "bilkul"),
+            "nahi" to listOf("hai", "yaar", "pata"),
+            "nhi" to listOf("hai", "yaar", "pata"),
+            "acha" to listOf("theek", "suno", "hai"),
+            "accha" to listOf("theek", "suno", "hai"),
+            "bhai" to listOf("kya", "sun", "kal"),
+            "kal" to listOf("milte", "subah", "tak"),
+            "abhi" to listOf("aaya", "tak", "kar"),
+            "pata" to listOf("nahi", "hai", "chala"),
+            "kar" to listOf("raha", "rahe", "liya"),
+            "raha" to listOf("hoon", "hai", "tha"),
+            "rahe" to listOf("ho", "hain", "the"),
         )
 
-        fun loadFromAssets(context: Context): GlideWordEngine {
-            val entries = ArrayList<Pair<String, Int>>(20000)
+        fun loadFromAssets(
+            context: Context,
+            languageMode: KeyboardLanguageMode = KeyboardLanguageMode.BILINGUAL,
+        ): GlideWordEngine {
+            val entries = ArrayList<Pair<String, Int>>(20500)
+            if (languageMode == KeyboardLanguageMode.BILINGUAL || languageMode == KeyboardLanguageMode.ENGLISH) {
+                readAssetLexicon(context, "en_words.txt", entries)
+            }
+            if (languageMode == KeyboardLanguageMode.BILINGUAL || languageMode == KeyboardLanguageMode.HINGLISH) {
+                readAssetLexicon(context, "hinglish_words.txt", entries)
+            }
+            return GlideWordEngine(entries)
+        }
+
+        private fun readAssetLexicon(
+            context: Context,
+            assetName: String,
+            target: MutableList<Pair<String, Int>>,
+        ) {
             runCatching {
-                context.assets.open("en_words.txt").bufferedReader().useLines { lines ->
+                context.assets.open(assetName).bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         val tab = line.indexOf('\t')
                         if (tab > 0) {
                             val w = line.substring(0, tab)
                             val f = line.substring(tab + 1).toIntOrNull() ?: 300
-                            entries.add(w to f)
+                            target.add(w to f)
                         }
                     }
                 }
             }
-            return GlideWordEngine(entries)
         }
 
         private fun buildIdealPath(word: String): FloatArray? {
